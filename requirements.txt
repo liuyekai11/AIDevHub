@@ -1,0 +1,6 @@
+PySide6
+SQLAlchemy>=2.0
+openai
+pydantic
+python-dotenv
+pytest

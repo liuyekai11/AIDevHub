@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[tool.poetry]
+name = "ai-dev-hub"
+version = "0.1.0"
+description = "AI Dev Hub - multi-model AI development collaboration platform"
+authors = ["AI Dev Hub Team <dev@example.com>"]
+
+[tool.poetry.dependencies]
+python = ">=3.11,<3.13"
+PySide6 = "*"
+SQLAlchemy = "^2.0"
+openai = "*"
+pydantic = "^1.10"
+python-dotenv = "*"
+
+[tool.poetry.dev-dependencies]
+pytest = "*"

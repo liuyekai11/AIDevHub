@@ -1,0 +1,85 @@
+{
+  "auth": {
+    "ok": true,
+    "models": [
+      "deepseek-flash",
+      "deepseek-v4-pro"
+    ],
+    "error": null,
+    "elapsed": 0.5291354656219482,
+    "checked_at": 0.5306646823883057
+  },
+  "models": null,
+  "flash": {
+    "ok": true,
+    "response": [
+      {
+        "index": 0,
+        "message": {
+          "role": "assistant",
+          "content": "",
+          "reasoning_content": "我们需要回答中文一句话介绍自己。用户要求“请用一句话介绍你自己。”"
+        },
+        "logprobs": null,
+        "finish_reason": "length"
+      }
+    ],
+    "model": "deepseek-flash",
+    "elapsed": 1.2798893451690674,
+    "error": null,
+    "http_status": 200,
+    "usage": {
+      "prompt_tokens": 36,
+      "completion_tokens": 16,
+      "total_tokens": 52,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 16
+      },
+      "prompt_cache_hit_tokens": 0,
+      "prompt_cache_miss_tokens": 36
+    },
+    "prompt_tokens": 36,
+    "completion_tokens": 16,
+    "total_tokens": 52,
+    "checked_at": 1.2808856964111328
+  },
+  "pro": {
+    "ok": true,
+    "response": [
+      {
+        "index": 0,
+        "message": {
+          "role": "assistant",
+          "content": "",
+          "reasoning_content": "我们需要回答用户中文请求：“请用一句话介绍你自己。” 需要一句话介绍"
+        },
+        "logprobs": null,
+        "finish_reason": "length"
+      }
+    ],
+    "model": "deepseek-v4-pro",
+    "elapsed": 1.4338734149932861,
+    "error": null,
+    "http_status": 200,
+    "usage": {
+      "prompt_tokens": 89,
+      "completion_tokens": 16,
+      "total_tokens": 105,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 16
+      },
+      "prompt_cache_hit_tokens": 0,
+      "prompt_cache_miss_tokens": 89
+    },
+    "prompt_tokens": 89,
+    "completion_tokens": 16,
+    "total_tokens": 105,
+    "checked_at": 1.4348721504211426
+  }
+}
