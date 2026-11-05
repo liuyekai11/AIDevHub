@@ -266,7 +266,7 @@ def test_state_query_does_not_create_instance():
     # Configured providers report a config-derived state before first use...
     assert manager.get_state("fake") == ProviderState.AVAILABLE
     # ...but querying never materialises an instance.
-    assert "fake" not in manager._instances
+    assert manager.has_instance("fake") is False
 
 
 def test_state_before_use_reflects_configuration():
@@ -323,6 +323,51 @@ def test_check_connection_recovers_after_failure():
     instance = manager.get_instance("fake")
     instance.connection_result = {"ok": False, "error": "timeout"}
     manager.check_connection("fake")
+    instance.connection_result = {"ok": True}
+    manager.check_connection("fake")
+    assert manager.get_state("fake") == ProviderState.AVAILABLE
+    assert manager.last_error("fake") is None
+
+
+def test_check_connection_exception_sets_connection_failed():
+    manager = _manager({"FAKE_API_KEY": "k"})
+    manager.register(_fake_registration())
+    instance = manager.get_instance("fake")
+
+    def boom():
+        raise RuntimeError("secret-detail /sk-LIVE-key-should-not-leak")
+
+    instance.test_connection = boom
+    result = manager.check_connection("fake")
+    assert result == {"ok": False, "error": "connection_check_failed"}
+    assert manager.get_state("fake") == ProviderState.CONNECTION_FAILED
+    assert manager.last_error("fake") == "connection_check_failed"
+
+
+def test_check_connection_exception_text_does_not_leak(caplog):
+    manager = _manager({"FAKE_API_KEY": "k"})
+    manager.register(_fake_registration())
+    instance = manager.get_instance("fake")
+
+    def boom():
+        raise RuntimeError("secret-detail /sk-LIVE-key-should-not-leak")
+
+    instance.test_connection = boom
+    with caplog.at_level("DEBUG"):
+        result = manager.check_connection("fake")
+    leaked = " ".join([str(result), " ".join(caplog.messages)])
+    assert "sk-LIVE" not in leaked
+    assert "secret-detail" not in leaked
+
+
+def test_check_connection_recovers_after_exception():
+    manager = _manager({"FAKE_API_KEY": "k"})
+    manager.register(_fake_registration())
+    instance = manager.get_instance("fake")
+    instance.test_connection = lambda: (_ for _ in ()).throw(RuntimeError("x"))
+    manager.check_connection("fake")
+    assert manager.get_state("fake") == ProviderState.CONNECTION_FAILED
+    del instance.test_connection
     instance.connection_result = {"ok": True}
     manager.check_connection("fake")
     assert manager.get_state("fake") == ProviderState.AVAILABLE
@@ -508,7 +553,7 @@ def test_ai_service_check_provider_delegates():
 
 
 def test_ai_service_register_default_providers():
-    service = AIService(manager=_manager({}), settings=_settings())
+    service = AIService(manager=_manager({}))
     service.register_default_providers()
     registration = service.manager.get_registration("deepseek")
     assert registration is not None
@@ -523,3 +568,310 @@ def test_ai_service_construction_is_offline():
         service.provider_state("deepseek")
         assert get.call_count == 0
         assert post.call_count == 0
+
+
+# ----------------------------------------------------------------------
+# P1.3-C: C2/C4 refresh
+# ----------------------------------------------------------------------
+def test_refresh_recreates_with_new_configuration():
+    settings = _settings()
+    manager = _manager({"FAKE_API_KEY": "k"}, settings=settings)
+    manager.register(_fake_registration(base_url_setting="deepseek_base_url"))
+    first = manager.get_instance("fake")
+    assert first.base_url == "https://api.deepseek.com"
+
+    settings.deepseek_base_url = "https://changed.example"
+    assert manager.get_instance("fake") is first  # stale until refreshed
+    manager.refresh("fake")
+    assert manager.get_instance("fake") is not first
+    assert manager.get_instance("fake").base_url == "https://changed.example"
+    assert manager.get_state("fake") == ProviderState.AVAILABLE
+
+
+def test_refresh_redetects_removed_api_key():
+    environ = {"FAKE_API_KEY": "k"}
+    manager = _manager(environ)
+    manager.register(_fake_registration())
+    manager.get_instance("fake")
+    assert manager.get_state("fake") == ProviderState.AVAILABLE
+
+    del environ["FAKE_API_KEY"]
+    assert manager.get_state("fake") == ProviderState.AVAILABLE  # cached
+    manager.refresh("fake")
+    assert manager.get_state("fake") == ProviderState.NOT_CONFIGURED
+    assert manager.has_instance("fake") is False
+
+
+def test_refresh_affects_only_target_provider():
+    manager = _manager({"FAKE_API_KEY": "k", "OTHER_API_KEY": "k2"})
+    manager.register(_fake_registration())
+    manager.register(ProviderRegistration(
+        provider_id="other", provider_class=FakeProvider,
+        display_name="Other", api_key_env="OTHER_API_KEY"))
+    fake = manager.get_instance("fake")
+    other = manager.get_instance("other")
+    manager.refresh("fake")
+    assert manager.get_instance("fake") is not fake
+    assert manager.get_instance("other") is other
+    assert manager.get_state("other") == ProviderState.AVAILABLE
+
+
+def test_refresh_requires_registration_and_stays_offline():
+    manager = _manager()
+    with pytest.raises(ProviderError, match="not registered"):
+        manager.refresh("missing")
+    with pytest.raises(ProviderError, match="not registered"):
+        manager.has_instance("missing")
+    with patch.object(deepseek_provider.requests, "get") as get, \
+            patch.object(deepseek_provider.requests, "post") as post:
+        manager.register(_fake_registration())
+        manager.refresh("fake")
+        manager.has_instance("fake")
+        assert get.call_count == 0
+        assert post.call_count == 0
+
+
+def test_refresh_clears_error_state():
+    manager = _manager({"FAKE_API_KEY": "k"})
+    manager.register(_fake_registration())
+    instance = manager.get_instance("fake")
+    instance.connection_result = {"ok": False, "error": "timeout"}
+    manager.check_connection("fake")
+    assert manager.last_error("fake") == "timeout"
+    manager.refresh("fake")
+    assert manager.last_error("fake") is None
+    assert manager.get_state("fake") == ProviderState.AVAILABLE
+
+
+def test_reset_instance_remains_available_alias():
+    manager = _manager({"FAKE_API_KEY": "k"})
+    manager.register(_fake_registration())
+    first = manager.get_instance("fake")
+    manager.reset_instance("fake")
+    assert manager.has_instance("fake") is False
+    assert manager.get_instance("fake") is not first
+
+
+# ----------------------------------------------------------------------
+# P1.3-C: L1/L2/L3 internals
+# ----------------------------------------------------------------------
+def test_has_instance_tracks_cache_only():
+    manager = _manager({"FAKE_API_KEY": "k"})
+    manager.register(_fake_registration())
+    assert manager.has_instance("fake") is False
+    manager.get_instance("fake")
+    assert manager.has_instance("fake") is True
+    manager.unregister("fake")
+    with pytest.raises(ProviderError, match="not registered"):
+        manager.has_instance("fake")
+
+
+def test_state_derivation_does_not_create_instance():
+    manager = _manager({"FAKE_API_KEY": "k"})
+    manager.register(_fake_registration())
+    assert manager.get_state("fake") == ProviderState.AVAILABLE
+    assert manager.has_instance("fake") is False
+    assert not hasattr(manager, "peek_state")  # L2: folded into _derive_state
+
+
+def test_overwrite_false_does_not_clear_existing_registration():
+    manager = _manager({"FAKE_API_KEY": "k"})
+    manager.register(_fake_registration())
+    first = manager.get_instance("fake")
+    with pytest.raises(ProviderError, match="already registered"):
+        manager.register(_fake_registration())
+    assert manager.get_instance("fake") is first
+    assert manager.get_state("fake") == ProviderState.AVAILABLE
+
+
+def test_unregister_clears_all_caches():
+    manager = _manager({"FAKE_API_KEY": "k"})
+    manager.register(_fake_registration())
+    manager.get_instance("fake")
+    manager.unregister("fake")
+    assert not manager.is_registered("fake")
+    with pytest.raises(ProviderError, match="not registered"):
+        manager.get_state("fake")
+    with pytest.raises(ProviderError, match="not registered"):
+        manager.last_error("fake")
+
+
+# ----------------------------------------------------------------------
+# P1.3-C: C3 settings source
+# ----------------------------------------------------------------------
+def test_ai_service_defaults_to_manager_settings():
+    settings = _settings(default_model="fake-1")
+    registry = _registry_with(ModelInfo("fake-1", provider="fake", purpose="a"))
+    manager = _manager({"FAKE_API_KEY": "k"}, settings=settings, registry=registry)
+    manager.register(_fake_registration())
+    service = AIService(manager=manager)
+    assert service.settings is settings  # same source, no silent copy
+    assert service.settings is manager.settings
+
+    result = service.chat("ping")
+    assert result["model"] == "fake-1"
+
+
+def test_ai_service_rejects_conflicting_settings():
+    manager = _manager({"FAKE_API_KEY": "k"})
+    with pytest.raises(ValueError, match="manager.settings"):
+        AIService(manager=manager, settings=_settings(default_model="other"))
+
+
+def test_ai_service_accepts_matching_settings_object():
+    settings = _settings(default_model="fake-1")
+    manager = _manager({"FAKE_API_KEY": "k"}, settings=settings)
+    service = AIService(manager=manager, settings=settings)
+    assert service.settings is settings
+
+
+def test_provider_manager_settings_property_is_read_only():
+    settings = _settings()
+    manager = _manager(settings=settings)
+    assert manager.settings is settings
+    with pytest.raises(AttributeError):
+        manager.settings = _settings()
+
+
+# ----------------------------------------------------------------------
+# P1.3-C: AIService dict safety
+# ----------------------------------------------------------------------
+class SharedDictProvider(FakeProvider):
+    shared_result = {"success": True, "text": "shared"}
+
+    def chat(self, model, prompt, max_tokens=64, temperature=None):
+        self.chat_calls.append((model, prompt, max_tokens, temperature))
+        return self.shared_result
+
+
+def test_ai_service_chat_does_not_mutate_provider_dict():
+    registry = _registry_with(ModelInfo("fake-1", provider="fake", purpose="a"))
+    settings = _settings(default_model="fake-1")
+    manager = _manager({"FAKE_API_KEY": "k"}, settings=settings, registry=registry)
+    manager.register(ProviderRegistration(
+        provider_id="fake", provider_class=SharedDictProvider,
+        display_name="Fake", api_key_env="FAKE_API_KEY"))
+    service = AIService(manager=manager)
+
+    result = service.chat("ping")
+    assert result is not SharedDictProvider.shared_result
+    assert SharedDictProvider.shared_result == {"success": True, "text": "shared"}
+    assert result["provider"] == "fake"
+    assert result["model"] == "fake-1"
+
+
+def test_ai_service_chat_keeps_provider_set_fields():
+    registry = _registry_with(ModelInfo("fake-1", provider="fake", purpose="a"))
+    settings = _settings(default_model="fake-1")
+    manager = _manager({"FAKE_API_KEY": "k"}, settings=settings, registry=registry)
+    manager.register(ProviderRegistration(
+        provider_id="fake", provider_class=FakeProvider,
+        display_name="Fake", api_key_env="FAKE_API_KEY"))
+    service = AIService(manager=manager)
+
+    result = service.chat("ping")
+    assert result["provider"] == "fake"  # provider's own value wins
+    assert result["text"] == "echo:ping"
+
+
+# ----------------------------------------------------------------------
+# P1.3-C1: DeepSeekProvider raising test_connection
+# ----------------------------------------------------------------------
+class RaisingDeepSeekProvider(DeepSeekProvider):
+    """Real DeepSeek provider whose connection probe raises."""
+
+    def __init__(self, *args, **kwargs):
+        # Force the HTTP path so no SDK client is built during the test.
+        with patch.object(deepseek_provider.importlib, "import_module",
+                          side_effect=ModuleNotFoundError("openai")):
+            super().__init__(*args, **kwargs)
+
+
+def _raising_deepseek_manager(**instance_attrs):
+    manager = _manager({"DEEPSEEK_API_KEY": "sk-LIVE-deepseek-key"},
+                       settings=_settings(
+                           deepseek_base_url="https://example.invalid/v1"))
+    manager.register(ProviderRegistration(
+        provider_id="deepseek", provider_class=RaisingDeepSeekProvider,
+        display_name="DeepSeek", api_key_env="DEEPSEEK_API_KEY",
+        base_url_setting="deepseek_base_url"))
+    instance = manager.get_instance("deepseek")
+    for name, value in instance_attrs.items():
+        setattr(instance, name, value)
+    return manager
+
+
+def test_deepseek_raising_check_is_caught_and_classified(caplog):
+    manager = _raising_deepseek_manager()
+    instance = manager.get_instance("deepseek")
+    assert instance.client is None  # HTTP path, no SDK client
+
+    def boom():
+        raise RuntimeError("sk-LIVE-deepseek-key /sk-LIVE response body")
+
+    instance.test_connection = boom
+    with caplog.at_level("DEBUG"):
+        result = manager.check_connection("deepseek")
+
+    assert result == {"ok": False, "error": "connection_check_failed"}
+    assert manager.get_state("deepseek") == ProviderState.CONNECTION_FAILED
+    assert manager.last_error("deepseek") == "connection_check_failed"
+    leaked = " ".join([repr(result), str(manager.get_state("deepseek")),
+                       str(manager.last_error("deepseek")),
+                       " ".join(caplog.messages)])
+    assert "sk-LIVE" not in leaked
+    assert "response body" not in leaked
+
+
+def test_deepseek_recovers_after_raising_check():
+    manager = _raising_deepseek_manager()
+    instance = manager.get_instance("deepseek")
+    instance.test_connection = lambda: (_ for _ in ()).throw(
+        RuntimeError("sk-LIVE-deepseek-key"))
+    manager.check_connection("deepseek")
+    assert manager.get_state("deepseek") == ProviderState.CONNECTION_FAILED
+
+    del instance.test_connection  # back to the real implementation
+    response = MagicMock(status_code=200)
+    response.json.return_value = {"data": [{"id": "deepseek-flash"}]}
+    with patch.object(deepseek_provider.requests, "get",
+                      return_value=response) as get:
+        result = manager.check_connection("deepseek")
+
+    assert result["ok"] is True
+    assert result["models"] == ["deepseek-flash"]
+    assert manager.get_state("deepseek") == ProviderState.AVAILABLE
+    assert manager.last_error("deepseek") is None
+    get.assert_called_once()
+
+
+# ----------------------------------------------------------------------
+# P1.3-C1: Provider-supplied result fields keep priority through AIService
+# ----------------------------------------------------------------------
+class CustomFieldsProvider(FakeProvider):
+    def chat(self, model, prompt, max_tokens=64, temperature=None):
+        self.chat_calls.append((model, prompt, max_tokens, temperature))
+        return {"success": True, "provider": "custom-provider",
+                "model": "custom-model"}
+
+
+def test_ai_service_preserves_provider_custom_fields():
+    registry = _registry_with(ModelInfo("fake-1", provider="fake", purpose="a"))
+    settings = _settings(default_model="fake-1")
+    manager = _manager({"FAKE_API_KEY": "k"}, settings=settings, registry=registry)
+    manager.register(ProviderRegistration(
+        provider_id="fake", provider_class=CustomFieldsProvider,
+        display_name="Fake", api_key_env="FAKE_API_KEY"))
+    service = AIService(manager=manager)
+    instance = manager.get_instance("fake")
+    original = CustomFieldsProvider.chat(
+        instance, "ping", 64)  # what the provider returns
+
+    result = service.chat("ping")
+
+    assert result is not original
+    assert original == {"success": True, "provider": "custom-provider",
+                        "model": "custom-model"}
+    assert result["success"] is True
+    assert result["provider"] == "custom-provider"
+    assert result["model"] == "custom-model"

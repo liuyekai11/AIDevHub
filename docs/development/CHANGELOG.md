@@ -4,6 +4,32 @@
 
 ## [未发布] - 2026-11-05
 
+### P1.3-C Provider Manager 缺陷修复
+
+修复（对应 `docs/reports/P1_3_B_CODE_REVIEW.md`）：
+- C1：`ProviderManager.check_connection()` 现在捕获 Provider 的
+  `test_connection()` 抛出的异常，置 `CONNECTION_FAILED`，错误分类固定为
+  `connection_check_failed`，异常原文不进入状态、日志或返回值。
+- C2/C4：新增 `ProviderManager.refresh(provider_id)`，清除指定 Provider 的实例、
+  状态与错误缓存，使下一次使用重新解析当前配置。不自动失效、不联网、不影响其他
+  Provider。`reset_instance()` 保留为 `refresh()` 的别名。
+- C3：新增只读属性 `ProviderManager.settings` 与 `AIService.settings`。
+
+变更（不兼容）：
+- `AIService(manager=..., settings=...)` 同时传入 Manager 和**与
+  `manager.settings` 不同的 Settings 对象**时会抛 `ValueError`。请改为在构造
+  `ProviderManager` 时传入该 Settings，再只传 `manager`，保证两者同源。
+
+改进：
+- `AIService.chat()` 不再修改 Provider 返回的 dict，而是返回补全字段后的新 dict，
+  Provider 自带字段优先级不变。
+- L1 `ProviderManager.has_instance()`、L2 `peek_state` 合并为私有
+  `_derive_state`、L3 抽取 `_forget()`。
+
+测试：`pytest` → 86 passed（原 67 + 新增 19）。
+
+## [未发布] - 2026-11-05
+
 ### P1.3-B Provider Manager 统一管理层
 
 新增：

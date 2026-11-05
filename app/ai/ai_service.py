@@ -19,13 +19,28 @@ class AIService:
 
     def __init__(self, manager: ProviderManager | None = None,
                  settings: Settings | None = None):
-        self._settings = settings if settings is not None else get_settings()
-        self._manager = manager if manager is not None else ProviderManager(
-            settings=self._settings)
+        if manager is not None:
+            if settings is not None and settings is not manager.settings:
+                # A service and its manager must agree on settings, otherwise
+                # the default model can point at a provider the manager never
+                # resolves its config from.
+                raise ValueError(
+                    "settings must match manager.settings; construct the "
+                    "manager with this settings object instead")
+            self._manager = manager
+            self._settings = manager.settings
+        else:
+            self._settings = settings if settings is not None else get_settings()
+            self._manager = ProviderManager(settings=self._settings)
 
     @property
     def manager(self) -> ProviderManager:
         return self._manager
+
+    @property
+    def settings(self) -> Settings:
+        """Return the settings object used by this service."""
+        return self._settings
 
     def register_default_providers(self) -> None:
         """Register the providers shipped with the application.
@@ -59,8 +74,12 @@ class AIService:
         result = provider.chat(model=model_id, prompt=prompt,
                                max_tokens=max_tokens, temperature=temperature)
         if isinstance(result, dict):
-            result.setdefault("provider", provider_id)
-            result.setdefault("model", model_id)
+            # Merge into a new dict: never mutate the provider's object. A
+            # value the provider set wins, as setdefault would have done.
+            merged = {**result}
+            merged.setdefault("provider", provider_id)
+            merged.setdefault("model", model_id)
+            return merged
         return result
 
     def check_provider(self, provider_id: str) -> Dict[str, Any]:

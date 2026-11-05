@@ -85,6 +85,19 @@ class ProviderManager:
         self._states: Dict[str, ProviderState] = {}
         self._last_errors: Dict[str, str] = {}
 
+    @property
+    def settings(self) -> Settings:
+        """The settings object this manager resolves provider config from.
+
+        Read-only. To pick up configuration changes:
+
+        - Change values on the current object, then call the affected
+          provider's :meth:`refresh`.
+        - Replacing the whole Settings object is not supported by the public
+          API: build a new ProviderManager instead.
+        """
+        return self._settings
+
     # ------------------------------------------------------------------
     # Registration
     # ------------------------------------------------------------------
@@ -97,17 +110,13 @@ class ProviderManager:
             raise ProviderError(f"provider {provider_id!r} is already registered")
         self._registrations[provider_id] = registration
         # Re-registration invalidates any cached instance and state.
-        self._instances.pop(provider_id, None)
-        self._states.pop(provider_id, None)
-        self._last_errors.pop(provider_id, None)
+        self._forget(provider_id)
 
     def unregister(self, provider_id: str) -> None:
         if provider_id not in self._registrations:
             raise ProviderError(f"provider {provider_id!r} is not registered")
         self._registrations.pop(provider_id, None)
-        self._instances.pop(provider_id, None)
-        self._states.pop(provider_id, None)
-        self._last_errors.pop(provider_id, None)
+        self._forget(provider_id)
 
     def is_registered(self, provider_id: str) -> bool:
         return provider_id in self._registrations
@@ -149,29 +158,47 @@ class ProviderManager:
         self._last_errors.pop(provider_id, None)
         return instance
 
-    def peek_state(self, provider_id: str) -> ProviderState:
-        registration = self._require_registration(provider_id)
-        cached = self._states.get(provider_id)
-        if cached is not None:
-            return cached
-        # Nothing evaluated yet: derive the state from configuration alone.
-        # This performs no instantiation and no network activity.
-        return self._resolve_config(registration)["state"]
-
     def get_state(self, provider_id: str) -> ProviderState:
         """Return the current state without creating an instance or networking."""
-        return self.peek_state(provider_id)
+        return self._derive_state(provider_id)
+
+    def has_instance(self, provider_id: str) -> bool:
+        """Whether an instance for ``provider_id`` is already cached.
+
+        Reads the cache only: never constructs a provider and never touches
+        the network.
+        """
+        self._require_registration(provider_id)
+        return provider_id in self._instances
+
+    def refresh(self, provider_id: str) -> None:
+        """Drop the cached instance, state and last error for one provider.
+
+        Call this after the provider's configuration changed (an API key in
+        the environment, a value on ``settings``) to make the next use resolve
+        the new configuration. Affects only ``provider_id``. Performs no
+        instantiation and no network activity; the state falls back to what
+        the current configuration implies until the provider is used again.
+        """
+        self._require_registration(provider_id)
+        self._forget(provider_id)
 
     def reset_instance(self, provider_id: str) -> None:
-        self._require_registration(provider_id)
-        self._instances.pop(provider_id, None)
-        self._states.pop(provider_id, None)
-        self._last_errors.pop(provider_id, None)
+        """Alias of :meth:`refresh`, kept for the P1.3-B public API."""
+        self.refresh(provider_id)
 
     def check_connection(self, provider_id: str) -> Dict[str, Any]:
         """Explicitly probe the provider. The only method that uses the network."""
         instance = self.get_instance(provider_id)
-        result = instance.test_connection()
+        try:
+            result = instance.test_connection()
+        except Exception:
+            # A provider is expected to return a result dict, but one that
+            # raises must not break the state machine or leak exception text.
+            logger.warning("Provider %s connection check failed", provider_id)
+            self._states[provider_id] = ProviderState.CONNECTION_FAILED
+            self._last_errors[provider_id] = "connection_check_failed"
+            return {"ok": False, "error": "connection_check_failed"}
         ok = bool(result.get("ok")) if isinstance(result, dict) else False
         self._states[provider_id] = (
             ProviderState.AVAILABLE if ok else ProviderState.CONNECTION_FAILED
@@ -212,6 +239,23 @@ class ProviderManager:
         if registration is None:
             raise ProviderError(f"provider {provider_id!r} is not registered")
         return registration
+
+    def _forget(self, provider_id: str) -> None:
+        """Drop every cached instance, state and error for one provider."""
+        self._instances.pop(provider_id, None)
+        self._states.pop(provider_id, None)
+        self._last_errors.pop(provider_id, None)
+
+    def _derive_state(self, provider_id: str) -> ProviderState:
+        """Return the cached state, or derive the initial state from config.
+
+        Deriving performs no instantiation and no network activity.
+        """
+        registration = self._require_registration(provider_id)
+        cached = self._states.get(provider_id)
+        if cached is not None:
+            return cached
+        return self._resolve_config(registration)["state"]
 
     def _env(self, name: str) -> str | None:
         source = self._environ if self._environ is not None else os.environ
