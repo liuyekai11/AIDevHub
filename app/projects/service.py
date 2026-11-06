@@ -7,10 +7,12 @@ confirmation string and is the only path that removes child data.
 """
 from __future__ import annotations
 
+import json
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, Iterator, List, Optional
+from typing import Dict, Iterator, List, Optional, Tuple
+
 from sqlalchemy import delete
 from sqlalchemy.orm import sessionmaker, Session
 
@@ -26,7 +28,10 @@ from ..database.models import (
     ProjectGitSnapshot, ProjectKnowledge, ProjectProfile, ProjectScanRun,
     utcnow,
 )
-from .context import ProjectRecord, ProjectType, ScanRunRecord, ScanStatus
+from .context import (
+    GitSnapshotRecord, ProjectRecord, ProjectType, ScanRunRecord, ScanStatus,
+)
+from .git_analyzer import GitAnalyzer, GitInfo
 from .scanner import (
     ProjectScanner,
     SCANNER_VERSION,
@@ -313,6 +318,62 @@ class ProjectContextService:
             self._require(ProjectRepository(session), project_id)
             return GitSnapshotRepository(session).prune_old_snapshots(
                 project_id, keep=keep)
+
+    # Git analysis -----------------------------------------------------
+    def refresh_git(self, project_id: int, *,
+                    analyzer: Optional[GitAnalyzer] = None
+                    ) -> Tuple[GitInfo, Optional[GitSnapshotRecord]]:
+        """Analyse a project's Git repository and snapshot the result.
+
+        The analyzer runs with no session held. A directory that is not a
+        Git repository is a normal outcome, not an error: nothing is
+        persisted and the returned :class:`GitInfo` carries
+        ``is_repo=False`` with the reason. Snapshots are written only for a
+        readable repository, through the existing
+        :meth:`create_git_snapshot`, which sanitises the remote URL and
+        prunes to the newest ten rows.
+        """
+        project = self._require_project(project_id)
+        effective = analyzer or GitAnalyzer()
+        info = effective.analyze(project.path)
+
+        if not info.is_repo:
+            self._raise_if_broken_repository(project.path, info)
+            return info, None
+        if info.git_available is False:
+            return info, None
+        if info.errors and info.commit_hash is None:
+            # Readable repo but nothing usable was collected.
+            return info, None
+
+        summary_json = json.dumps(info.to_status_summary(),
+                                  ensure_ascii=False, sort_keys=True)
+        snapshot = self.create_git_snapshot(
+            project_id,
+            branch=info.branch,
+            commit_hash=info.commit_hash,
+            status_summary=summary_json,
+            remote_url=info.remote_url)
+        return info, snapshot
+
+    @staticmethod
+    def _raise_if_broken_repository(project_path: str,
+                                    info: GitInfo) -> None:
+        """Fail loudly when the project has a ``.git`` that Git cannot use.
+
+        A directory without ``.git`` is simply "not a repository" and is
+        reported as such. A directory *with* ``.git`` that Git rejects
+        (corrupt metadata, broken config) is a real problem the caller must
+        see, not something to mask as "no repository".
+        """
+        if info.git_available is False:
+            if not any(".git" in error for error in info.errors):
+                return
+        marker = Path(project_path) / ".git"
+        if marker.exists() and not info.is_repo:
+            raise ProjectError(
+                f"git repository at {project_path!r} is not readable: "
+                + ("; ".join(info.errors) or "unknown git error"))
 
     # Scan runs --------------------------------------------------------
     def create_scan_run(self, project_id: int, status: str, **fields):

@@ -15,7 +15,8 @@
 | P1.3-C/C1 | Provider 缺陷修复 + 测试/文档补强 | 完成 |
 | P1.4-A | Project Context Manager 数据层与协议 | 完成（第三轮审查修复已提交，待复审） |
 | P1.4-B1 | Project Scanner（文件结构 / 计数 / 大小 / 类型分布） | 完成（本地提交，待验收） |
-| P1.4-B2+ | Git 分析 / 技术栈探测 / Context Builder | 未开始 |
+| P1.4-B2 | Git Analyzer（分支 / HEAD / 工作区 / 远程 / 最近提交） | 完成（本地提交，待验收） |
+| P1.4-B3+ | 技术栈探测 / Context Builder | 未开始 |
 
 ## 当前能力
 
@@ -43,12 +44,21 @@
   `last_scan_at`；`detected_stack` 与用户 Knowledge 不受影响。
   预算可通过环境变量 `SCAN_MAX_FILES` / `SCAN_MAX_TOTAL_BYTES` /
   `SCAN_MAX_DEPTH` / `SCAN_MAX_SECONDS` 覆盖。
+- **Git 分析（P1.4-B2）**：`app.projects.git_analyzer.GitAnalyzer` 只读采集
+  仓库根、分支、HEAD、游离 HEAD 状态、工作区增删改/未跟踪计数、upstream 与
+  ahead/behind、origin 远程地址（脱敏后）、最近 10 条提交（仅内存，不落库）。
+  所有命令经单一入口 `_run()` 执行：参数列表、无 shell、逐条超时、禁止交互；
+  白名单仅 `rev-parse` `status` `branch` `remote` `log` `rev-list`，拒绝
+  `-c` 与 `--output`；不 fetch、不联网、不修改仓库任何状态。
+  `ProjectContextService.refresh_git()` 将结果写入既有 Git Snapshot
+  （`status_summary` 为结构化 JSON），非 Git 项目返回 `is_repo=False` 且不落库；
+  含 `.git` 但不可读时抛 `ProjectError`。Git 分析失败不影响 Scanner。
 
 ## 测试状态
 
 ```text
 .venv\Scripts\python.exe -m pytest -q
-272 passed, 5 skipped in 9.3s   (277 collected)
+309 passed, 5 skipped in 34.4s   (314 collected)
 ```
 
 | 测试文件 | 用例数 |
@@ -61,6 +71,7 @@
 | test_deepseek_provider_p1.py | 8 |
 | test_deepseek_provider_p12.py | 10 |
 | test_deepseek_provider_p13.py | 5 |
+| test_git_analyzer.py | 37 |
 | test_main_startup.py | 10 |
 | test_paths.py | 14（3 跳过） |
 | test_project_path_constraints.py | 15 |
@@ -68,7 +79,7 @@
 | test_project_scanner.py | 39（2 跳过） |
 | test_project_service.py | 19 |
 | test_provider_manager.py | 62 |
-| **合计** | **277 收集 / 272 通过 / 5 跳过** |
+| **合计** | **314 收集 / 309 通过 / 5 跳过** |
 
 数据库测试全部使用 `tmp_path` 下的独立 SQLite 文件与独立 Engine / SessionFactory，
 用例结束 `dispose()`；不会读写 `data/ai_dev_hub.db`。
@@ -81,9 +92,15 @@
 3. GUI 尚未接入 `AIService`。
 4. `feature/p1.3-provider-manager` 分支未推送远程，未合并 main。
 5. 迁移使用 SQLite 专有 `ALTER TABLE ADD COLUMN`，换数据库需重写。
-6. `ProjectType` 目前只登记枚举，实际探测与写入留待 P1.4-B2。
+6. `ProjectType` 目前只登记枚举；Git Analyzer 不推断项目类型，技术栈探测留待后续阶段。
 7. P1.4-B1 两项跳过用例：Linux 权限拒绝目录测试在 Windows 不适用；软链接
    跨根测试在无符号链接权限的 Windows 账户上自动跳过。
+8. P1.4-B2：本机 Git 可用，因此「Git 缺失」「命令超时」两项以注入方式验证
+   （指定不存在的可执行文件 / 替换 `subprocess.run`），未在真实缺 Git 环境下运行。
+9. P1.4-B2 环境修复：本机曾存在误建的空仓库 `C:\Users\yekai.liu\.git`（0 提交、
+   无引用、无对象），导致 Git 将所有下属临时目录识别为其工作树；经用户确认后
+   已删除。`tests/conftest.py` 另加 autouse 夹具为每个 `tmp_path` 放置空的
+   `.git` 标记，使测试不再依赖开发者机器的目录布局。
 
 ## 架构约束（后续阶段需遵守）
 

@@ -4,6 +4,57 @@
 
 ## [未发布] - 2026-11-06
 
+### P1.4-B2 Git Analyzer
+
+新增：
+- `app/projects/git_analyzer.py`：只读的 Git 仓库状态采集器。
+  - `GitInfo`：`is_repo`、`repository_root`、`branch`、`commit_hash`、
+    `is_detached`、`is_dirty`、`modified_count` / `added_count` /
+    `deleted_count` / `untracked_count`、`ahead` / `behind` / `upstream`、
+    `remote_url`、`recent_commits`、`errors`、`git_available`；
+    `to_status_summary()` 生成写入快照的结构化 JSON。
+  - `GitCommit`：最近提交的 hash / 作者 / 时间 / 标题（只在内存，不落库）。
+  - `GitAnalyzer`：单一执行入口 `_run()`，子命令白名单
+    `rev-parse` `status` `branch` `remote` `log` `rev-list`；参数列表调用、
+    无 `shell=True`、`stdin=DEVNULL`、UTF-8 解码（`errors="replace"`）、
+    逐条超时；环境固定 `GIT_OPTIONAL_LOCKS=0`、`GIT_TERMINAL_PROMPT=0`，
+    清除 `GIT_DIR` / `GIT_WORK_TREE`；拒绝 `-c` 与 `--output` 参数。
+    不 fetch、不联网、不修改工作区 / 索引 / 引用 / 配置。
+  - 异常：`GitNotInstalledError`、`GitTimeoutError`、`GitCommandError`。
+    非仓库目录、损坏仓库、无提交仓库均以 `GitInfo.errors` 报告，不抛出。
+  - 工作区状态用 `status --porcelain=v1 -z --no-renames` 解析，兼容空格与
+    中文文件名；ahead/behind 用 `rev-list --left-right --count`，无 upstream
+    时为 `None`（不伪造 0）；远程 URL 经 `sanitize_remote_url()`。
+  - 目录若仅位于其他仓库工作树之内（自身无 `.git`），按非仓库处理。
+- `tests/test_git_analyzer.py`：37 项用例，除「Git 缺失」「超时」两项以
+  注入模拟（本机 Git 可用，无法自然产生）外，全部使用 `tmp_path` 下的
+  真实本地仓库，不 Mock subprocess 主体功能。覆盖仓库识别（常规 /
+  非仓库 / 子目录 / 裸仓库 / 空仓库）、分支 / HEAD / 游离 HEAD、
+  增删改未跟踪计数、中文与空格文件名、不修改仓库状态、无 origin /
+  HTTPS / SSH / scp 形式远程、凭据清洗、无 upstream、ahead/behind、
+  最近 10 条提交、中文提交标题、Git 缺失、超时、损坏仓库、命令白名单、
+  Service 快照写入 / 清洗 / 非仓库不落库 / 保留 10 条 / 项目不存在。
+
+修改：
+- `app/projects/service.py`：新增
+  `ProjectContextService.refresh_git(project_id)`：取项目 → 校验路径 →
+  运行 `GitAnalyzer`（不持会话）→ 非仓库返回明确状态且不落库 → 可读仓库
+  （`git_available`、有 `commit_hash`）经既有 `create_git_snapshot()` 写入
+  `branch` / `commit_hash` / `status_summary`（结构化 JSON）/
+  `remote_url`，返回 `(GitInfo, GitSnapshotRecord)`。不新增 Repository，
+  不改既有保留 10 条与清洗语义；含 `.git` 但 Git 无法读取的项目抛
+  `ProjectError`，不被掩盖为「无仓库」。
+- `app/projects/__init__.py`：导出 Git Analyzer 公开类型（纯增量）。
+- `tests/conftest.py`：新增 autouse 夹具，为每个测试的 `tmp_path` 放置空的
+  `.git` 标记目录，阻断 Git 向上查找，避免测试结果受开发者机器上
+  （如家目录误建仓库）影响。
+
+未修改：`app/ai/**`、`app/database/**`、`app/main.py`、`app/ui/**`、
+Scanner、数据库 Schema、依赖清单，以及未跟踪文件
+`docs/reports/P1_4_A_COMMIT_FINAL_REVIEW_BUNDLE.md`。
+
+测试：`pytest` → 309 passed, 5 skipped（314 collected）。
+
 ### P1.4-B1 Project Scanner
 
 新增：

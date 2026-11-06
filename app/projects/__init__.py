@@ -16,6 +16,15 @@ from .context import (
     sanitize_remote_url,
 )
 from .adapter_base import ProjectAdapter, ProjectInfo
+from .git_analyzer import (
+    GIT_ANALYZER_VERSION,
+    GitAnalyzer,
+    GitCommandError,
+    GitCommit,
+    GitInfo,
+    GitNotInstalledError,
+    GitTimeoutError,
+)
 from .registry import AdapterRegistry
 from .repositories import (
     GitSnapshotRepository,
@@ -35,8 +44,15 @@ from .scanner import (
 
 __all__ = [
     "AdapterRegistry",
+    "GIT_ANALYZER_VERSION",
+    "GitAnalyzer",
+    "GitCommandError",
+    "GitCommit",
+    "GitInfo",
+    "GitNotInstalledError",
     "GitSnapshotRecord",
     "GitSnapshotRepository",
+    "GitTimeoutError",
     "KnowledgeRecord",
     "KnowledgeRepository",
     "KnowledgeType",

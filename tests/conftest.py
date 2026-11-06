@@ -12,6 +12,27 @@ from sqlalchemy.orm import sessionmaker
 from app.database import database as db
 
 
+@pytest.fixture(autouse=True)
+def _isolate_tmp_from_enclosing_repository(tmp_path):
+    """Give every test's ``tmp_path`` a ``.git`` marker.
+
+    Pytest creates its temp trees under the user's temp directory, which can
+    sit inside some unrelated repository's working tree (an accidental
+    ``git init`` in the home directory is the classic case). Git then
+    resolves every temp directory to that repository, and behaviour depends
+    on the developer's machine. An empty ``.git`` directory is not a valid
+    repository, but it stops Git from searching above ``tmp_path``; tests
+    that need a real repository create one explicitly.
+    """
+    marker = tmp_path / ".git"
+    if not marker.exists():
+        try:
+            marker.mkdir()
+        except OSError:
+            pass
+    yield
+
+
 @pytest.fixture()
 def db_path(tmp_path):
     """Path of a temporary SQLite file for one test."""
