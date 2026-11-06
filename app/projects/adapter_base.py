@@ -1,8 +1,11 @@
-"""Base class for project adapters."""
+"""Base class for project adapters.
+
+The protocol stays as defined; stack detection is added in P1.4-B.
+"""
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Protocol, Dict, Any
+from typing import Protocol, Dict, Any, List
 
 
 @dataclass
@@ -21,3 +24,6 @@ class ProjectAdapter(Protocol):
 
     def git_status(self, path: str) -> Dict[str, Any]:
         """Return Git status summary for the project path."""
+
+
+__all__ = ["ProjectAdapter", "ProjectInfo"]

@@ -4,6 +4,141 @@
 
 ## [未发布] - 2026-11-05
 
+### P1.4-A 第三轮审查修复（路径 key 只计算一次）
+
+修改：
+- `app/database/database.py`：
+  - `migrate()` 在需要重建时**只读取一次历史行、只计算一次 canonical
+    path keys**，并把同一份 `rows` / `keys` 传给 `find_path_conflicts()`
+    与 `_rebuild_projects()`。此前两者各自在内部读行并计算 key，同一批
+    数据在一次迁移中被计算两次，也与「共用同一批 key」的描述不符。
+  - `find_path_conflicts(connection, *, rows=None, keys=None)` 与
+    `_rebuild_projects(connection, *, rows=None, keys=None)` 新增可选参数：
+    迁移内传入共享结果；独立调用时仍自行读取计算，行为不变（公开签名向后兼容）。
+  - 异常行为不变：key 计算失败仍抛 `MigrationPathKeyError` 并携带全部坏行；
+    历史冲突仍由 `ProjectPathConflictError` 在任何 DDL 之前中止；UNIQUE 约束
+    与数据迁移结果不变。key 计算失败现在发生在冲突检测与重建**之前**，
+    两者都不会执行。
+- `tests/test_database_path_key.py`：新增 5 项——每条历史路径在一次迁移中
+  只计算一次；冲突检测与重建共用同一份 keys；共享计算下 key 失败仍完整回滚
+  且两个消费者均未执行；多坏行仍一次报全；重复迁移不再计算 key。
+  原 `_boom` 替身改为接受 `**_kwargs`（签名适配，断言未改）。
+
+测试：`pytest` → 225 passed, 3 skipped（228 collected）。
+
+## [未发布] - 2026-11-05
+
+### P1.4-A 第二轮审查问题修复（外键恢复连接失效 / 路径 key 异常显式中止）
+
+新增（`app/core/exceptions.py`）：
+- `MigrationPathKeyError`：历史行的 `path_key` 无法可靠计算时中止迁移，
+  携带 `projects=[{"id","path"}, ...]` 全量坏行明细。
+- `MigrationRestoreError`：迁移本身成功但 `PRAGMA foreign_keys=ON`
+  恢复失败时抛出（连接已被失效处理）。
+
+修改：
+- `app/database/database.py`：
+  - `migrate()` 异常路径分三种情况处理：正常完成（恢复 pragma、连接归池）；
+    事务内异常（回滚、恢复 pragma、**原异常原样抛出**）；恢复失败
+    （`logger.warning` + `connection.invalidate()`，旧连接被关闭不再入池，
+    不覆盖原始迁移异常；迁移成功时抛 `MigrationRestoreError`）。原先
+    `except: logger.debug` 吞异常的写法删除。
+  - `_legacy_path_key()` 删除静默回退到 `normalise_project_path` 的分支
+    （该回退会让同一批历史数据混用两种 key 规则），失败即抛
+    `MigrationPathKeyError`；新增 `_legacy_path_keys()` 批量计算、
+    一次报告全部坏行；`find_path_conflicts()` 与 `_rebuild_projects()`
+    共用同一批 key。
+- 测试平台无关化：`tests/test_database_path_key.py` /
+  `test_database_migration.py` 的 legacy 路径全部改由 `tmp_path`
+  派生（字面量 `D:/...` 在 POSIX 上是相对路径，会虚证 Windows 语义）；
+  `tests/test_paths.py` 增加平台策略说明、Windows 驱动符纯函数测试、
+  POSIX 反向守卫。
+- `tests/test_project_path_constraints.py` 新增并发连接身份验证
+  （`checkout` 事件记录两线程各自拿到的底层驱动连接并断言不同），
+  原并发用例未改动。
+
+测试：`pytest` → 220 passed, 3 skipped（223 collected；跳过项为无权限
+符号链接与 POSIX 专属用例，均注明原因）。
+
+## [未发布] - 2026-11-05
+
+### P1.4-A 审查问题修复（路径唯一性 / 迁移事务 / 三态参数）
+
+新增：
+- `app/core/paths.py`：路径规范化唯一入口。`normalise_project_path()`
+  （`expanduser` + `resolve` + 正斜杠 + 去尾分隔符）、`case_insensitive_fs()`
+  （探测真实文件系统大小写行为：用例变体 `exists()` 判定 + 最近存在祖先
+  + `os.path.normcase` 兜底，**不对所有系统无条件 `lower()`**）、
+  `path_key_for()`（在大小写折叠卷上取小写键）。
+- `Project.path_key`（`VARCHAR(1024) NOT NULL`）+ 表级
+  `CONSTRAINT uq_projects_path_key UNIQUE (path_key)`；原始 `path` 保留展示。
+- `find_path_conflicts()`：只读检测历史重复路径键，返回分组明细。
+- `app/core/exceptions.py`：`ProjectPathConflictError`（带 `conflicts` 明细）、
+  `DuplicateProjectPathError`。
+- `tests/test_paths.py`（12）、`tests/test_database_path_key.py`（16）、
+  `tests/test_project_path_constraints.py`（14）。
+
+修改：
+- `app/database/database.py`：
+  - `create_engine_for()` 负责创建数据库文件父目录（`mkdir(parents=True)`），
+    是唯一的文件系统副作用；
+  - 连接事件设 `isolation_level = None`，`begin` 事件发真实 `BEGIN`，使
+    SQLite DDL 可回滚（Python 3.12 驱动会隐式提交 DDL，SQLAlchemy 的
+    "BEGIN (implicit)" 不下发语句）；
+  - `migrate()` 全程单事务：`ALTER TABLE` → 每轮无条件 COALESCE 回填 →
+    冲突预检（有冲突则 `ProjectPathConflictError`，不做任何变更）→
+    `projects` 重建（含 UNIQUE）→ `create_all`。失败整体回滚，可重试；重复执行返回 `[]`。
+- `app/projects/repositories.py`：`add()` / `update()` 计算并同步 `path_key`，
+  `IntegrityError` 转为 `DuplicateProjectPathError`；`get_by_path()` 走 `path_key`；
+  `KnowledgeRepository.update()` 三态参数（未传保持 / `None` 清空 / 值替换），
+  空字符串是合法值而非清空。
+- `app/projects/service.py`：注册的预检查（只读事务）与 INSERT（写事务）分离，
+  避免 SQLite 先读后写并发死锁；并发落败者返回与预检查一致的
+  "already registered"。`get_profile()` 区分「项目不存在」抛
+  `ProjectNotFoundError` 与「无 Profile」返回 `None`。
+
+测试：`pytest` → 207 passed, 2 skipped（跳过项为管理员权限符号链接、POSIX 专属用例）。
+
+未包含：Scanner、Git 分析器、技术栈探测、ContextBuilder、GUI、AI 调用（P1.4-B 未开始）。
+
+## [未发布] - 2026-11-05
+
+### P1.4-A Project Context Manager 数据层与协议
+
+新增：
+- `app/database/models.py`：`Project` 扩展 `project_type / created_at /
+  updated_at / last_scan_at / archived_at`；新增 `ProjectProfile`、
+  `ProjectKnowledge`、`ProjectGitSnapshot`、`ProjectScanRun`；
+  `MAX_SNAPSHOTS_PER_PROJECT = 10`。
+- `app/database/database.py`：`create_engine_for()`（含每连接
+  `PRAGMA foreign_keys=ON`）、幂等 `migrate()`（`PRAGMA table_info` +
+  `ALTER TABLE` + 回填，不删库重建）、可注入 `init_db(engine, session_factory)`。
+- `app/projects/context.py`：枚举、冻结记录 dataclass、
+  `sanitize_remote_url()`（HTTPS 凭据整段移除，`ssh://` 以 `***@` 占位，
+  scp 风格原样，畸形输入不抛异常）。
+- `app/projects/repositories.py`：`ProjectRepository` / `ProfileRepository` /
+  `KnowledgeRepository` / `GitSnapshotRepository` / `ScanRunRepository`，
+  全部按 `project_id` 隔离；Snapshot 写入后自动保留最新 10 份。
+- `app/projects/service.py`：`ProjectService`（注册 / 归档 / 恢复 / enabled /
+  永久删除需 `"permanently_delete"` 确认）、`ProjectContextService`。
+- `app/core/exceptions.py`：`ProjectError` / `ProjectNotFoundError` /
+  `ProjectDataIsolationError`。
+- `tests/conftest.py`、`tests/test_database_migration.py`、
+  `tests/test_project_service.py`、`tests/test_project_repositories.py`。
+
+修改：
+- `tests/test_database.py` 改为临时数据库测试，不再访问
+  `data/ai_dev_hub.db`。
+- `app/projects/adapter_base.py` 仅更新文档与 `__all__`，协议未变
+  （未新增 `stack()`）。
+- `app/database/__init__.py`、`app/projects/__init__.py` 导出补齐。
+
+测试：`pytest` → 165 passed（原 89 + 新增 76）。
+
+未包含：Scanner、Git 分析器、技术栈探测、ContextBuilder、GUI、AI 调用。
+
+## [未发布] - 2026-11-05
+
 ### P1.3-C Provider Manager 缺陷修复
 
 修复（对应 `docs/reports/P1_3_B_CODE_REVIEW.md`）：

@@ -12,7 +12,9 @@
 | P1.2 | Provider 稳定性修复（解析、传输选择、错误分类、安全） | 完成 |
 | P1.3-A | SDK 初始化回退机制测试验证 | 完成 |
 | P1.3-B | Provider Manager 统一管理层 + AIService | 完成 |
-| P1.4 | （未开始） | 未开始 |
+| P1.3-C/C1 | Provider 缺陷修复 + 测试/文档补强 | 完成 |
+| P1.4-A | Project Context Manager 数据层与协议 | 完成（第三轮审查修复已提交，待复审） |
+| P1.4-B | 项目探测层（Scanner / Git 分析 / 技术栈） | 未开始 |
 
 ## 当前能力
 
@@ -22,12 +24,20 @@
   `AIService` 为业务层统一入口。
 - **状态**：NOT_CONFIGURED / CONFIGURATION_INVALID / INITIALIZATION_FAILED /
   AVAILABLE / CONNECTION_FAILED。`AVAILABLE` 仅表示实例创建成功，不代表联网可用。
+- **项目上下文（P1.4-A）**：`ProjectService` 管理注册 / 归档 / 恢复 / 永久删除
+  （删除必须显式确认字符串）；`ProjectContextService` 管理 Profile、Knowledge、
+  Git Snapshot（每项目保留 10 份）、ScanRun。所有子表按 `project_id` 严格隔离，
+  远程地址持久化前脱敏。
+- **路径唯一性（P1.4-A 修复）**：规范化后的 `path_key` 上有数据库级 UNIQUE 约束，
+  大小写行为跟随真实文件系统（Windows 折叠，Linux 按实际，macOS 探测卷），
+  原始 `path` 原样保留。迁移检测到历史冲突时中止并输出明细，不删除、不合并、不覆盖。
+  尚未实现 Scanner / Git 分析 / 技术栈探测 / ContextBuilder。
 
 ## 测试状态
 
 ```text
 .venv\Scripts\python.exe -m pytest -q
-67 passed
+225 passed, 3 skipped in 7.5s   (228 collected)
 ```
 
 | 测试文件 | 用例数 |
@@ -35,11 +45,20 @@
 | test_ai_provider.py | 2 |
 | test_config.py | 1 |
 | test_database.py | 1 |
+| test_database_migration.py | 13 |
+| test_database_path_key.py | 34 |
 | test_deepseek_provider_p1.py | 8 |
 | test_deepseek_provider_p12.py | 10 |
 | test_deepseek_provider_p13.py | 5 |
-| test_provider_manager.py | 40 |
-| **合计** | **67** |
+| test_paths.py | 14（3 跳过） |
+| test_project_path_constraints.py | 15 |
+| test_project_repositories.py | 44 |
+| test_project_service.py | 19 |
+| test_provider_manager.py | 62 |
+| **合计** | **228 收集 / 225 通过 / 3 跳过** |
+
+数据库测试全部使用 `tmp_path` 下的独立 SQLite 文件与独立 Engine / SessionFactory，
+用例结束 `dispose()`；不会读写 `data/ai_dev_hub.db`。
 
 ## 已知问题
 
@@ -48,6 +67,8 @@
 2. PySide6 未安装，GUI 未运行验证。
 3. GUI 尚未接入 `AIService`。
 4. `feature/p1.3-provider-manager` 分支未推送远程，未合并 main。
+5. 迁移使用 SQLite 专有 `ALTER TABLE ADD COLUMN`，换数据库需重写。
+6. `ProjectType` 目前只登记枚举，实际探测与写入留待 P1.4-B。
 
 ## 架构约束（后续阶段需遵守）
 
@@ -56,3 +77,6 @@
 - 软件启动、构造 `AIService`、查询状态均不得联网；只有显式 `check_connection()`
   才发起请求。
 - 任何日志、状态、异常消息不得包含 API Key 明文。
+- 项目数据按 `project_id` 隔离；Repository 的每条子表语句都必须带 `project_id`。
+- `enabled` 与 `archived_at` 分离：归档是默认删除方式，永久删除需显式确认字符串。
+- 远程 URL 在持久化前必须经 `sanitize_remote_url()`，不得存储凭据或令牌。
