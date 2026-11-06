@@ -33,6 +33,14 @@ class Settings:
         self.deepseek_base_url: str = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com")
         self.default_model: str = os.getenv("DEFAULT_MODEL", "deepseek-flash")
 
+        # Project scanner budgets (P1.4-B1). Any budget hit stops the scan
+        # early and marks the run as truncated; see app.projects.scanner.
+        self.scan_max_files: int = int(os.getenv("SCAN_MAX_FILES", "20000"))
+        self.scan_max_total_bytes: int = int(os.getenv(
+            "SCAN_MAX_TOTAL_BYTES", str(200 * 1024 * 1024)))
+        self.scan_max_depth: int = int(os.getenv("SCAN_MAX_DEPTH", "12"))
+        self.scan_max_seconds: float = float(os.getenv("SCAN_MAX_SECONDS", "30"))
+
 
 def get_settings() -> Settings:
     return Settings()

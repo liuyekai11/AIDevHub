@@ -24,7 +24,14 @@ from .repositories import (
     ProjectRepository,
     ScanRunRepository,
 )
-from .service import ProjectService
+from .service import ProjectContextService, ProjectService
+from .scanner import (
+    ProjectScanner,
+    SCANNER_VERSION,
+    ScanBudget,
+    ScanPathError,
+    ScanResult,
+)
 
 __all__ = [
     "AdapterRegistry",
@@ -36,11 +43,17 @@ __all__ = [
     "ProfileRecord",
     "ProfileRepository",
     "ProjectAdapter",
+    "ProjectContextService",
     "ProjectInfo",
     "ProjectRecord",
     "ProjectRepository",
+    "ProjectScanner",
     "ProjectService",
     "ProjectType",
+    "SCANNER_VERSION",
+    "ScanBudget",
+    "ScanPathError",
+    "ScanResult",
     "ScanRunRecord",
     "ScanRunRepository",
     "ScanStatus",

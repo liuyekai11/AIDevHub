@@ -11,10 +11,10 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, Iterator, List, Optional
-
 from sqlalchemy import delete
 from sqlalchemy.orm import sessionmaker, Session
 
+from ..core.config import get_settings
 from ..core.exceptions import (
     DuplicateProjectPathError,
     ProjectError,
@@ -26,7 +26,14 @@ from ..database.models import (
     ProjectGitSnapshot, ProjectKnowledge, ProjectProfile, ProjectScanRun,
     utcnow,
 )
-from .context import ProjectRecord, ProjectType
+from .context import ProjectRecord, ProjectType, ScanRunRecord, ScanStatus
+from .scanner import (
+    ProjectScanner,
+    SCANNER_VERSION,
+    ScanBudget,
+    ScanPathError,
+    ScanResult,
+)
 from .repositories import (
     GitSnapshotRepository,
     KnowledgeRepository,
@@ -328,7 +335,134 @@ class ProjectContextService:
             self._require(ProjectRepository(session), project_id)
             return ScanRunRepository(session).list_by_project(project_id)
 
+    # Scanning ---------------------------------------------------------
+    def scan_project(self, project_id: int, *,
+                     budget: Optional[ScanBudget] = None,
+                     scanner: Optional[ProjectScanner] = None) -> ScanRunRecord:
+        """Scan one registered project and persist the outcome.
+
+        Orchestration order: load and validate the project, create the scan
+        run in its own short transaction, run the filesystem scanner with no
+        session held, then write statistics, the profile structure summary
+        and ``last_scan_at`` each in their own transaction.
+
+        * A scan that finished — with or without a budget truncation — ends
+          as ``completed``/``truncated`` and updates ``last_scan_at``.
+        * A scan whose root is unusable (missing, not a directory) ends as
+          ``failed`` with the reason recorded; ``last_scan_at`` is untouched.
+        * The profile's auto-generated ``structure_summary`` and scanner
+          ``meta`` keys are the only profile columns written: the user's
+          ``ProjectKnowledge`` lives in another table and
+          ``detected_stack`` is never sent by this flow.
+        """
+        project = self._require_project(project_id)
+        if project.is_archived:
+            raise ProjectError(
+                f"project {project_id} is archived and cannot be scanned")
+
+        run = self.create_scan_run(project_id, ScanStatus.RUNNING.value)
+        started_at = run.started_at or utcnow()
+
+        effective_scanner = scanner or self._default_scanner(budget)
+        try:
+            scan = effective_scanner.scan(project.path)
+        except ScanPathError as error:
+            self.update_scan_run(
+                project_id, run.id,
+                status=ScanStatus.FAILED.value,
+                error_message=str(error),
+                started_at=started_at,
+                finished_at=utcnow())
+            raise ProjectError(
+                f"scan of project {project_id} failed: {error}") from error
+        except OSError as error:
+            message = f"filesystem error during scan: {error}"
+            self.update_scan_run(
+                project_id, run.id,
+                status=ScanStatus.FAILED.value,
+                error_message=message,
+                started_at=started_at,
+                finished_at=utcnow())
+            raise ProjectError(
+                f"scan of project {project_id} failed: {error}") from error
+
+        status = (ScanStatus.TRUNCATED.value if scan.truncated
+                  else ScanStatus.COMPLETED.value)
+        message = self._scan_error_message(scan)
+        self.update_scan_run(
+            project_id, run.id,
+            status=status,
+            files_scanned=scan.files_scanned,
+            total_bytes=scan.total_bytes,
+            truncated=scan.truncated,
+            error_message=message,
+            started_at=started_at,
+            finished_at=utcnow())
+
+        self._persist_profile_summary(project_id, run.id, scan)
+        with self.session() as session:
+            ProjectRepository(session).update(
+                project_id, last_scan_at=utcnow())
+        return self.get_scan_run(project_id, run.id)
+
+    @staticmethod
+    def _default_scanner(budget: Optional[ScanBudget]) -> ProjectScanner:
+        if budget is not None:
+            return ProjectScanner(budget=budget)
+        settings = get_settings()
+        return ProjectScanner(budget=ScanBudget(
+            max_files=settings.scan_max_files,
+            max_total_bytes=settings.scan_max_total_bytes,
+            max_depth=settings.scan_max_depth,
+            max_seconds=settings.scan_max_seconds,
+        ))
+
+    def _persist_profile_summary(self, project_id: int, run_id: int,
+                                 scan: ScanResult) -> None:
+        """Write the scanner-owned profile columns, preserving the rest.
+
+        ``structure_summary`` is scanner-owned and always replaced. ``meta``
+        is merged: existing non-scanner keys survive, ``scan_run_id`` and
+        ``scanner_version`` are (re)set by this flow. ``detected_stack`` is
+        never sent, so whatever a stack detector wrote stays as it is.
+        """
+        summary = scan.to_profile_summary()
+        with self.session() as session:
+            existing = ProfileRepository(session).get_by_project(project_id)
+            if existing is None:
+                ProfileRepository(session).save(
+                    project_id,
+                    structure_summary=summary,
+                    metadata={"scan_run_id": run_id,
+                              "scanner_version": SCANNER_VERSION})
+                return
+            merged_meta = dict(existing.metadata or {})
+            merged_meta["scan_run_id"] = run_id
+            merged_meta["scanner_version"] = SCANNER_VERSION
+            ProfileRepository(session).update(
+                project_id,
+                structure_summary=summary,
+                metadata=merged_meta)
+
+    @staticmethod
+    def _scan_error_message(scan: ScanResult) -> Optional[str]:
+        if not scan.errors and not scan.truncated:
+            return None
+        parts: List[str] = []
+        if scan.truncated:
+            parts.append(f"scan truncated by {scan.budget_hit} budget")
+        if scan.errors:
+            shown = "; ".join(scan.errors[:10])
+            more = len(scan.errors) - 10
+            parts.append(f"{len(scan.errors)} error(s): {shown}"
+                         + (f" ... (+{more} more)" if more > 0 else ""))
+        return " | ".join(parts)
+
     # ------------------------------------------------------------------
+    def _require_project(self, project_id: int) -> ProjectRecord:
+        with self.session() as session:
+            return self._require(ProjectRepository(session), project_id)
+
     @staticmethod
     def _require(repository: ProjectRepository,
                  project_id: int) -> ProjectRecord:

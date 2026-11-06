@@ -1,6 +1,6 @@
 # AI Dev Hub 开发状态
 
-更新时间：2026-11-05
+更新时间：2026-11-06
 当前分支：`feature/p1.3-provider-manager`（本地，未推送）
 
 ## 阶段总览
@@ -14,7 +14,8 @@
 | P1.3-B | Provider Manager 统一管理层 + AIService | 完成 |
 | P1.3-C/C1 | Provider 缺陷修复 + 测试/文档补强 | 完成 |
 | P1.4-A | Project Context Manager 数据层与协议 | 完成（第三轮审查修复已提交，待复审） |
-| P1.4-B | 项目探测层（Scanner / Git 分析 / 技术栈） | 未开始 |
+| P1.4-B1 | Project Scanner（文件结构 / 计数 / 大小 / 类型分布） | 完成（本地提交，待验收） |
+| P1.4-B2+ | Git 分析 / 技术栈探测 / Context Builder | 未开始 |
 
 ## 当前能力
 
@@ -32,12 +33,22 @@
   大小写行为跟随真实文件系统（Windows 折叠，Linux 按实际，macOS 探测卷），
   原始 `path` 原样保留。迁移检测到历史冲突时中止并输出明细，不删除、不合并、不覆盖。
   尚未实现 Scanner / Git 分析 / 技术栈探测 / ContextBuilder。
+- **项目扫描（P1.4-B1）**：`app.projects.scanner.ProjectScanner` 只读文件元信息
+  （不读正文），四维预算（20000 文件 / 200 MB / 深度 12 / 30 秒）任一触发即
+  停止并标记 `truncated`；集中忽略 `.git`、`node_modules`、`.venv`、`venv`、
+  `Library`、`Temp`、`Obj`、`Build`、`Builds`、`Logs`、`__pycache__`、
+  `.pytest_cache`（大小写不敏感）；不跟随软链接，逐项校验路径不逃逸项目根。
+  `ProjectContextService.scan_project()` 写入 ScanRun、Profile 的
+  `structure_summary`（scanner 专有）与合并后的 `meta`，仅成功时更新
+  `last_scan_at`；`detected_stack` 与用户 Knowledge 不受影响。
+  预算可通过环境变量 `SCAN_MAX_FILES` / `SCAN_MAX_TOTAL_BYTES` /
+  `SCAN_MAX_DEPTH` / `SCAN_MAX_SECONDS` 覆盖。
 
 ## 测试状态
 
 ```text
 .venv\Scripts\python.exe -m pytest -q
-225 passed, 3 skipped in 7.5s   (228 collected)
+272 passed, 5 skipped in 9.3s   (277 collected)
 ```
 
 | 测试文件 | 用例数 |
@@ -50,12 +61,14 @@
 | test_deepseek_provider_p1.py | 8 |
 | test_deepseek_provider_p12.py | 10 |
 | test_deepseek_provider_p13.py | 5 |
+| test_main_startup.py | 10 |
 | test_paths.py | 14（3 跳过） |
 | test_project_path_constraints.py | 15 |
 | test_project_repositories.py | 44 |
+| test_project_scanner.py | 39（2 跳过） |
 | test_project_service.py | 19 |
 | test_provider_manager.py | 62 |
-| **合计** | **228 收集 / 225 通过 / 3 跳过** |
+| **合计** | **277 收集 / 272 通过 / 5 跳过** |
 
 数据库测试全部使用 `tmp_path` 下的独立 SQLite 文件与独立 Engine / SessionFactory，
 用例结束 `dispose()`；不会读写 `data/ai_dev_hub.db`。
@@ -68,7 +81,9 @@
 3. GUI 尚未接入 `AIService`。
 4. `feature/p1.3-provider-manager` 分支未推送远程，未合并 main。
 5. 迁移使用 SQLite 专有 `ALTER TABLE ADD COLUMN`，换数据库需重写。
-6. `ProjectType` 目前只登记枚举，实际探测与写入留待 P1.4-B。
+6. `ProjectType` 目前只登记枚举，实际探测与写入留待 P1.4-B2。
+7. P1.4-B1 两项跳过用例：Linux 权限拒绝目录测试在 Windows 不适用；软链接
+   跨根测试在无符号链接权限的 Windows 账户上自动跳过。
 
 ## 架构约束（后续阶段需遵守）
 

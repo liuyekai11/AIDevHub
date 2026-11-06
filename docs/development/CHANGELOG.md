@@ -2,6 +2,42 @@
 
 本文件记录每个阶段实际交付的变更。日期为提交日期。
 
+## [未发布] - 2026-11-06
+
+### P1.4-B1 Project Scanner
+
+新增：
+- `app/projects/scanner.py`：`ScanBudget`（四维预算：文件数 20,000 /
+  累计大小 200 MB / 深度 12（根 = 0）/ 时长 30 s）、`ScanResult`
+  （结构化结果：文件数、总字节、目录树、扩展名分布、分类计数、入口文件、
+  构建清单、错误列表、`truncated` 与触发原因）、`ProjectScanner`
+  （纯文件系统扫描，不接触数据库）。仅采集元信息（名称、扩展名、
+  大小、mtime），不读取普通文件正文；入口/清单文件按文件名与路径规则识别。
+- `tests/test_project_scanner.py`：37 项用例（另有 2 项按平台跳过），
+  覆盖任务要求的 20 类场景：常规扫描、计数、大小、类型统计、目录结构、
+  忽略目录（逐个验证 + 大小写不敏感）、四项预算分别触发、权限拒绝子目录
+  （`os.walk` `onerror`，Linux）、项目目录缺失、软链接/路径逃逸防护、
+  截断标记、ScanRun 创建/更新、Profile 创建/更新、`detected_stack` 保留、
+  Knowledge 不受影响、`last_scan_at` 更新规则、失败状态与错误信息。
+  时间预算用可注入时钟（`FakeClock`）测试，不等待真实 30 秒。
+
+修改：
+- `app/projects/service.py`：`ProjectContextService.scan_project()`
+  编排扫描（获取项目 → 校验 → 建 ScanRun → 扫描（不持会话）→ 写统计 →
+  写 Profile → 更新 `last_scan_at`）。复用既有 Repository/Service，
+  未新增持久化通道。状态复用 `ScanStatus` 既有五个合法值：
+  正常完成 `completed`；预算截断 `truncated` 且保留部分结果；根目录不可用
+  `failed`（记录错误与结束时间，不改 `last_scan_at`）。Profile 只写
+  scanner 拥有的 `structure_summary`（整体替换）与 `meta`（合并：保留
+  非扫描键，重写 `scan_run_id` / `scanner_version`）；`detected_stack`
+  与用户 Knowledge 不触碰。
+- `app/core/config.py`：新增 `scan_max_files` / `scan_max_total_bytes` /
+  `scan_max_depth` / `scan_max_seconds` 四项设置（默认 20000 /
+  209715200 / 12 / 30.0），支持环境变量覆盖（`SCAN_MAX_FILES` 等）。
+- `app/projects/__init__.py`：导出 scanner 公开类型。
+
+测试：`pytest` → 272 passed, 5 skipped（277 collected）。
+
 ## [未发布] - 2026-11-05
 
 ### P1.4-A 第三轮审查修复（路径 key 只计算一次）
