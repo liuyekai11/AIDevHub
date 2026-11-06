@@ -3,28 +3,58 @@ from __future__ import annotations
 
 import sys
 import logging
+
 from .core.config import get_settings
 from .core.logging_config import setup_logging
 from .database import init_db
-from .ui.main_window import MainWindow
-
-from PySide6.QtWidgets import QApplication
 
 
-def main():
+STARTUP_ERROR_TITLE = "数据库初始化失败"
+STARTUP_ERROR_TEXT = "数据库初始化失败，应用无法启动。请查看日志获取详细错误信息。"
+
+
+def show_startup_error():
+    """Show the database-initialization-failure dialog.
+
+    Must only be called after a ``QApplication`` has been created — ``main``
+    creates it before ``init_db`` so this dialog is always safe to show. The
+    dialog text is deliberately generic: the exception detail only goes to the
+    log, so database paths and other internals are not shown in the UI.
+    """
+    from PySide6.QtWidgets import QMessageBox
+
+    QMessageBox.critical(None, STARTUP_ERROR_TITLE, STARTUP_ERROR_TEXT)
+
+
+def main() -> int:
     settings = get_settings()
     logger = setup_logging()
 
     logger.info("Starting %s", settings.app_name)
 
-    # Initialize database
+    from PySide6.QtWidgets import QApplication
+
+    # Qt widgets — including the startup error dialog — require a
+    # QApplication to exist before they can be shown, so create it before
+    # anything that can fail during startup. Exactly one is created here.
+    app = QApplication(sys.argv)
+
+    # Initialize database. A failure here means the schema could not be
+    # brought up to date, so the main window must not be created: it would
+    # run against an incomplete or incompatible database.
     try:
         init_db()
         logger.info("Database initialized at %s", settings.database_path)
-    except Exception as e:
-        logger.exception("Database initialization failed: %s", e)
+    except Exception:
+        logger.exception("Database initialization failed; aborting startup")
+        try:
+            show_startup_error()
+        except Exception:
+            logger.exception("Could not display the startup error dialog")
+        return 1
 
-    app = QApplication(sys.argv)
+    from .ui.main_window import MainWindow
+
     window = MainWindow()
     window.show()
     logger.info("Main window shown")
@@ -32,11 +62,11 @@ def main():
     try:
         ret = app.exec()
         logger.info("Application exited with code %s", ret)
-        sys.exit(ret)
+        return ret
     except Exception as e:
         logger.exception("Application runtime error: %s", e)
-        sys.exit(1)
+        return 1
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
