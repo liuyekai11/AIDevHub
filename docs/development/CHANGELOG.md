@@ -4,6 +4,58 @@
 
 ## [未发布] - 2026-11-06
 
+### P1.4-B3 Stack Detector
+
+新增：
+- `app/projects/adapter_base.py`：`TechStack`（`kind` / `name` / `language` /
+  `framework` / `package_manager` / `version` / `module` / `evidence` /
+  `tools` / `confidence`），固定字段顺序、排序列表、稳定 JSON；
+  `to_dict` / `from_dict` / `serialise` / `deserialise` 支持完整往返与
+  旧数据、坏数据的安全降级。`ProjectAdapter` 协议新增 `stack(path)`。
+- `app/projects/adapters/`：
+  - `python_adapter.py`：由 `pyproject.toml`（PEP 621 与 Poetry）、
+    `requirements*.txt`、`setup.py`、`setup.cfg`、`Pipfile`、`poetry.lock`、
+    `uv.lock` 识别；仅在无任何打包元数据时才不识别（散落的 `.py` 文件不算）；
+    框架只从依赖声明推断（Django / FastAPI / Flask 等）；包管理器
+    poetry / uv / pipenv / pip；版本取 `requires-python` 或 Poetry
+    `[tool.poetry.dependencies].python`。
+  - `unity_adapter.py`：`Assets/`、`ProjectSettings/`、`Packages/manifest.json`
+    三项中至少两项，且必须有 Unity 专有标记（避免普通 `Assets` 目录误判）；
+    读取 `ProjectVersion.txt` 版本与 `manifest.json` 包列表；识别 URP / HDRP
+    等渲染管线；输出为 C# 语言 + Unity 框架。
+  - `web_adapter.py`：`package.json`、各类锁文件、`vite/next/nuxt/angular/
+    webpack/svelte/astro` 配置；框架来自依赖（Next.js、React、Vue、Angular、
+    Svelte、Astro 等），宿主框架隐含的视图层（Next.js → React）也记录；
+    TypeScript 识别；npm / pnpm / yarn / bun 取自锁文件，`packageManager`
+    字段仅作回退；仅含 TypeScript 工具链的库/CLI 不视为 Web 项目。
+  - `manifest_files.py`：唯一的清单读取入口。按精确文件名读取（不 glob），
+    单文件大小上限（默认 1 MiB）、拒绝符号链接、校验目标位于项目根内、
+    UTF-8（含 BOM）宽松解码、解析器容错、同一检测内按路径缓存；不遍历源码。
+  - `layout.py`：有界目录探测。根目录 + 根下最多 12 个子目录 + 每个子目录
+    最多 10 个二级目录 + `packages/`、`apps/` 下最多 20 个包；跳过
+    `.git`、`node_modules`、`.venv`、`dist` 等目录；不跟随符号链接。
+  - `stack_detector.py`：逐个运行 Adapter 并隔离异常（单个 Adapter 失败
+    只记录错误），结果去重后按 `(kind, module, name)` 稳定排序。
+- `app/projects/registry.py`：`AdapterRegistry` 保留 `register` /
+  `list_adapters`，新增 `detect(path)` 与 `detect_with_errors(path)`；
+  新增 `default_registry()` 注册 Python、Unity、Web 三个默认 Adapter。
+- `ProjectContextService.detect_stack(project_id)`：运行检测（不持会话），
+  把结果写入 `ProjectProfile.detected_stack`；已有 Profile 只更新该列，
+  无 Profile 时创建且 `structure_summary` / `meta` 保持为空；不修改
+  `Project.project_type`、Knowledge、Git Snapshot、ScanRun，不新增表。
+- `tests/test_stack_detector.py`（57 项，3 项按平台跳过）、
+  `tests/test_stack_service.py`（16 项）。
+
+修改：
+- `app/projects/__init__.py`：导出 `TechStack`、`StackDetector`、
+  `sort_stacks`、`default_registry`、`STACK_KINDS`（纯增量）。
+
+未修改：数据库 Schema、`app/ai/**`、`app/main.py`、`app/ui/**`、
+Scanner、Git Analyzer 核心，以及受保护文件
+`docs/reports/P1_4_A_COMMIT_FINAL_REVIEW_BUNDLE.md`。
+
+测试：`pytest` → 379 passed, 8 skipped（387 collected）。
+
 ### P1.4-B2 Git Analyzer
 
 新增：

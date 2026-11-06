@@ -28,10 +28,12 @@ from ..database.models import (
     ProjectGitSnapshot, ProjectKnowledge, ProjectProfile, ProjectScanRun,
     utcnow,
 )
+from .adapter_base import TechStack
 from .context import (
     GitSnapshotRecord, ProjectRecord, ProjectType, ScanRunRecord, ScanStatus,
 )
 from .git_analyzer import GitAnalyzer, GitInfo
+from .registry import AdapterRegistry, default_registry
 from .scanner import (
     ProjectScanner,
     SCANNER_VERSION,
@@ -355,6 +357,41 @@ class ProjectContextService:
             status_summary=summary_json,
             remote_url=info.remote_url)
         return info, snapshot
+
+    # Stack detection --------------------------------------------------
+    def detect_stack(self, project_id: int, *,
+                     registry: Optional[AdapterRegistry] = None
+                    ) -> Tuple[List[TechStack], List[str]]:
+        """Detect the project's technology stacks and store them.
+
+        The adapters run read-only, with no session held. The result (a list,
+        empty when nothing was recognised) is written to
+        ``ProjectProfile.detected_stack`` only; ``structure_summary`` and
+        ``meta`` keep their values, and user Knowledge, the project row and
+        ``project_type`` are never touched. An existing profile row is
+        updated; a missing one is created with empty summary/meta, the same
+        way :meth:`save_profile` would.
+
+        Returns ``(stacks, errors)``. A directory that is missing or is not a
+        directory produces an empty list and an error — not an exception;
+        the project itself must exist, otherwise
+        :class:`ProjectNotFoundError` is raised as usual.
+        """
+        project = self._require_project(project_id)
+        detector = registry if registry is not None else default_registry()
+        stacks, errors = detector.detect_with_errors(project.path)
+        payload = TechStack.serialise(stacks)
+        with self.session() as session:
+            self._require(ProjectRepository(session), project_id)
+            existing = ProfileRepository(session).get_by_project(project_id)
+            if existing is None:
+                ProfileRepository(session).save(
+                    project_id, detected_stack=payload,
+                    structure_summary=None, metadata=None)
+            else:
+                ProfileRepository(session).update(
+                    project_id, detected_stack=payload)
+        return stacks, errors
 
     @staticmethod
     def _raise_if_broken_repository(project_path: str,

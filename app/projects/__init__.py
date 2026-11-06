@@ -1,7 +1,8 @@
 """Project registration, user knowledge and project context data layer.
 
-Only ``ProjectService`` and ``repositories`` are exported here; scanning,
-Git analysis and context building belong to later phases.
+Exports cover the services, repositories, the scanner, the Git analyzer
+and the stack-detection adapters. The Project Context Builder belongs to a
+later phase.
 """
 
 from .context import (
@@ -15,7 +16,7 @@ from .context import (
     ScanStatus,
     sanitize_remote_url,
 )
-from .adapter_base import ProjectAdapter, ProjectInfo
+from .adapter_base import STACK_KINDS, ProjectAdapter, ProjectInfo, TechStack
 from .git_analyzer import (
     GIT_ANALYZER_VERSION,
     GitAnalyzer,
@@ -25,7 +26,8 @@ from .git_analyzer import (
     GitNotInstalledError,
     GitTimeoutError,
 )
-from .registry import AdapterRegistry
+from .adapters.stack_detector import StackDetector, sort_stacks
+from .registry import AdapterRegistry, default_registry
 from .repositories import (
     GitSnapshotRepository,
     KnowledgeRepository,
@@ -44,6 +46,11 @@ from .scanner import (
 
 __all__ = [
     "AdapterRegistry",
+    "STACK_KINDS",
+    "StackDetector",
+    "TechStack",
+    "default_registry",
+    "sort_stacks",
     "GIT_ANALYZER_VERSION",
     "GitAnalyzer",
     "GitCommandError",

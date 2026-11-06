@@ -16,7 +16,8 @@
 | P1.4-A | Project Context Manager 数据层与协议 | 完成（第三轮审查修复已提交，待复审） |
 | P1.4-B1 | Project Scanner（文件结构 / 计数 / 大小 / 类型分布） | 完成（本地提交，待验收） |
 | P1.4-B2 | Git Analyzer（分支 / HEAD / 工作区 / 远程 / 最近提交） | 完成（本地提交，待验收） |
-| P1.4-B3+ | 技术栈探测 / Context Builder | 未开始 |
+| P1.4-B3 | Stack Detector（Python / Unity / Web 多技术栈识别） | 完成（本地提交，待验收） |
+| P1.4-B4+ | Context Builder | 未开始 |
 
 ## 当前能力
 
@@ -53,12 +54,22 @@
   `ProjectContextService.refresh_git()` 将结果写入既有 Git Snapshot
   （`status_summary` 为结构化 JSON），非 Git 项目返回 `is_repo=False` 且不落库；
   含 `.git` 但不可读时抛 `ProjectError`。Git 分析失败不影响 Scanner。
+- **技术栈识别（P1.4-B3）**：`app.projects.adapters` 下三个只读 Adapter
+  （Python / Unity / Web），只读取白名单清单文件（单文件 ≤ 1 MiB、拒绝
+  符号链接、不离开项目根、不执行项目代码、不联网），目录探测有明确上限
+  （12 个根子目录 / 10 个二级目录 / 20 个工作区包）。识别结果 `TechStack`
+  含 `kind`、`name`、`language`、`framework`、`package_manager`、`version`、
+  `module`、`evidence`、`tools`、`confidence`，可稳定序列化并往返。
+  `AdapterRegistry.detect()` 多个 Adapter 同时运行、单点失败不影响其他、
+  结果按 `(kind, module, name)` 稳定排序。`detect_stack()` 仅写入
+  `ProjectProfile.detected_stack`，不触碰其他列、Knowledge 或
+  `project_type`。Monorepo 按包列出（`module` 区分），不做跨包合并。
 
 ## 测试状态
 
 ```text
 .venv\Scripts\python.exe -m pytest -q
-309 passed, 5 skipped in 34.4s   (314 collected)
+379 passed, 8 skipped in 43.9s   (387 collected)
 ```
 
 | 测试文件 | 用例数 |
@@ -79,7 +90,9 @@
 | test_project_scanner.py | 39（2 跳过） |
 | test_project_service.py | 19 |
 | test_provider_manager.py | 62 |
-| **合计** | **314 收集 / 309 通过 / 5 跳过** |
+| test_stack_detector.py | 57（3 跳过） |
+| test_stack_service.py | 16 |
+| **合计** | **387 收集 / 379 通过 / 8 跳过** |
 
 数据库测试全部使用 `tmp_path` 下的独立 SQLite 文件与独立 Engine / SessionFactory，
 用例结束 `dispose()`；不会读写 `data/ai_dev_hub.db`。
@@ -97,7 +110,9 @@
    跨根测试在无符号链接权限的 Windows 账户上自动跳过。
 8. P1.4-B2：本机 Git 可用，因此「Git 缺失」「命令超时」两项以注入方式验证
    （指定不存在的可执行文件 / 替换 `subprocess.run`），未在真实缺 Git 环境下运行。
-9. P1.4-B2 环境修复：本机曾存在误建的空仓库 `C:\Users\yekai.liu\.git`（0 提交、
+9. P1.4-B3 三项跳过用例均为符号链接相关（Windows 账户无建链权限）：清单
+   指向项目外、`Assets` 目录指向项目外、候选目录跳过链接目录。
+10. P1.4-B2 环境修复：本机曾存在误建的空仓库 `C:\Users\yekai.liu\.git`（0 提交、
    无引用、无对象），导致 Git 将所有下属临时目录识别为其工作树；经用户确认后
    已删除。`tests/conftest.py` 另加 autouse 夹具为每个 `tmp_path` 放置空的
    `.git` 标记，使测试不再依赖开发者机器的目录布局。
@@ -112,3 +127,6 @@
 - 项目数据按 `project_id` 隔离；Repository 的每条子表语句都必须带 `project_id`。
 - `enabled` 与 `archived_at` 分离：归档是默认删除方式，永久删除需显式确认字符串。
 - 远程 URL 在持久化前必须经 `sanitize_remote_url()`，不得存储凭据或令牌。
+- 技术栈识别只读清单文件，不得执行项目代码、安装依赖或联网；新增 Adapter
+  必须走 `ManifestReader` 与 `layout.candidate_directories()`，不得自行遍历源码。
+- `detected_stack` 为 `TechStack` 字典列表，写入只由 `detect_stack()` 负责。
