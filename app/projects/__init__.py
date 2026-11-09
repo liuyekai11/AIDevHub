@@ -1,8 +1,8 @@
 """Project registration, user knowledge and project context data layer.
 
-Exports cover the services, repositories, the scanner, the Git analyzer
-and the stack-detection adapters. The Project Context Builder belongs to a
-later phase.
+Exports cover the services, repositories, the scanner, the Git analyzer,
+the stack-detection adapters and the Context Builder that assembles the
+stored data into a :class:`ProjectContext`.
 """
 
 from .context import (
@@ -35,6 +35,24 @@ from .repositories import (
     ProjectRepository,
     ScanRunRepository,
 )
+from .project_context import (
+    CONTEXT_SCHEMA_VERSION,
+    ContextMetadata,
+    GitSection,
+    KnowledgeEntry,
+    ProfileSection,
+    ProjectBasicInfo,
+    ProjectContext,
+    StructureSection,
+    TechnicalStackEntry,
+)
+from .context_builder import (
+    CONTEXT_BUILDER_VERSION,
+    ContextBudget,
+    ContextBuilder,
+    ContextBuilderInputError,
+    DEFAULT_MAX_CONTEXT_CHARS,
+)
 from .service import ProjectContextService, ProjectService
 from .scanner import (
     ProjectScanner,
@@ -46,6 +64,20 @@ from .scanner import (
 
 __all__ = [
     "AdapterRegistry",
+    "CONTEXT_BUILDER_VERSION",
+    "CONTEXT_SCHEMA_VERSION",
+    "ContextBudget",
+    "ContextBuilder",
+    "ContextBuilderInputError",
+    "ContextMetadata",
+    "DEFAULT_MAX_CONTEXT_CHARS",
+    "GitSection",
+    "KnowledgeEntry",
+    "ProfileSection",
+    "ProjectBasicInfo",
+    "ProjectContext",
+    "StructureSection",
+    "TechnicalStackEntry",
     "STACK_KINDS",
     "StackDetector",
     "TechStack",

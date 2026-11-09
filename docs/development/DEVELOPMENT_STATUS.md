@@ -1,6 +1,6 @@
 # AI Dev Hub 开发状态
 
-更新时间：2026-11-06
+更新时间：2026-11-09
 当前分支：`feature/p1.3-provider-manager`（本地，未推送）
 
 ## 阶段总览
@@ -17,7 +17,8 @@
 | P1.4-B1 | Project Scanner（文件结构 / 计数 / 大小 / 类型分布） | 完成（本地提交，待验收） |
 | P1.4-B2 | Git Analyzer（分支 / HEAD / 工作区 / 远程 / 最近提交） | 完成（本地提交，待验收） |
 | P1.4-B3 | Stack Detector（Python / Unity / Web 多技术栈识别） | 完成（本地提交，待验收） |
-| P1.4-B4+ | Context Builder | 未开始 |
+| P1.4-B4 | Context Builder（统一 `ProjectContext` 组装 + 字符预算） | 完成（本地提交，待验收） |
+| P1.4-B5+ | Context Reader（数据库读取与上下文状态判断） | 未开始 |
 
 ## 当前能力
 
@@ -64,17 +65,32 @@
   结果按 `(kind, module, name)` 稳定排序。`detect_stack()` 仅写入
   `ProjectProfile.detected_stack`，不触碰其他列、Knowledge 或
   `project_type`。Monorepo 按包列出（`module` 区分），不做跨包合并。
+- **上下文组装（P1.4-B4）**：`app.projects.project_context.ProjectContext` 为统一
+  DTO（`schema_version` / `project` / `profile` / `knowledge` /
+  `knowledge_completeness` / `technical_stack` / `git` / `structure` /
+  `metadata` / `warnings`），`app.projects.context_builder.ContextBuilder.build()`
+  把已读取的 Project / Profile / Knowledge / Git Snapshot 记录（或等价 dict）
+  组装为它。Builder 不持有 Session、不访问 Repository、不调用
+  Scanner / GitAnalyzer / Adapter / AI，不读文件、不修改输入；缺来源或坏字段
+  降级为空分区加 warning，单个来源失败不影响其他来源。输出确定（列表排序、
+  固定键序、逐字节相同的 JSON），可完整序列化往返。Git 只暴露 `remote_host`，
+  不含完整远程地址或凭据。字符预算按 `len(to_json())` 计量：`max_chars` 为目标、
+  `hard_max_chars` 为绝对上限；按「元数据 → Git → 结构 → 技术栈」有序裁剪可选
+  信息，项目基础信息永不裁剪；知识只在超过硬上限（未设置时为目标值）时从末尾
+  收缩，并置 `knowledge_completeness="partial"`、在 `metadata.budget` 计数、
+  给出 warning，从不静默截断。B5 负责读取数据与判断上下文状态。
 
 ## 测试状态
 
 ```text
 .venv\Scripts\python.exe -m pytest -q
-379 passed, 8 skipped in 43.9s   (387 collected)
+449 passed, 8 skipped in 45.8s   (457 collected)
 ```
 
 | 测试文件 | 用例数 |
 | --- | --- |
 | test_ai_provider.py | 2 |
+| test_context_builder.py | 70 |
 | test_config.py | 1 |
 | test_database.py | 1 |
 | test_database_migration.py | 13 |
@@ -92,7 +108,7 @@
 | test_provider_manager.py | 62 |
 | test_stack_detector.py | 57（3 跳过） |
 | test_stack_service.py | 16 |
-| **合计** | **387 收集 / 379 通过 / 8 跳过** |
+| **合计** | **457 收集 / 449 通过 / 8 跳过** |
 
 数据库测试全部使用 `tmp_path` 下的独立 SQLite 文件与独立 Engine / SessionFactory，
 用例结束 `dispose()`；不会读写 `data/ai_dev_hub.db`。
@@ -130,3 +146,8 @@
 - 技术栈识别只读清单文件，不得执行项目代码、安装依赖或联网；新增 Adapter
   必须走 `ManifestReader` 与 `layout.candidate_directories()`，不得自行遍历源码。
 - `detected_stack` 为 `TechStack` 字典列表，写入只由 `detect_stack()` 负责。
+- `ContextBuilder` 只做组装：不得引入数据库会话、Repository、Scanner、
+  GitAnalyzer、Adapter 或 AI Provider 调用，不得读取项目文件或修改输入对象。
+  数据读取与上下文状态判断属于 B5。
+- 用户 Knowledge 只能读取与组织，不得改写、替换或静默丢弃；预算导致收缩时
+  必须置 `knowledge_completeness="partial"` 并留下计数与 warning。

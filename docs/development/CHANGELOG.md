@@ -2,7 +2,65 @@
 
 本文件记录每个阶段实际交付的变更。日期为提交日期。
 
-## [未发布] - 2026-11-06
+## [未发布] - 2026-11-09
+
+### P1.4-B4 Context Builder
+
+新增：
+- `app/projects/project_context.py`：`ProjectContext` DTO 及其分区类型
+  - `ProjectBasicInfo`（冻结）：`project_id`、`name`、`path`（原样）、
+    `project_type`、`description`、`enabled`、`archived`、`created_at`、
+    `updated_at`、`last_scan_at`。
+  - `ProfileSection`：`present`、`updated_at`、`structure_summary`、
+    `metadata`（自动检测数据）。
+  - `KnowledgeEntry`（冻结）：`id`、`knowledge_type`、`title`、`content`、
+    `created_at`、`updated_at`，内容逐字保留（用户维护数据）。
+  - `TechnicalStackEntry`：B3 的 `kind` / `name` / `language` / `framework` /
+    `package_manager` / `version` / `module` / `evidence` / `tools` /
+    `confidence`，不重复识别。
+  - `GitSection`：快照 id、采集时间、分支、commit hash、`is_repo` /
+    `is_detached` / `is_dirty`、增删改/未跟踪计数、ahead / behind、upstream、
+    仅主机名的 `remote_host`、错误列表（截断上限）。不含完整远程地址与凭据。
+  - `StructureSection`：B1 扫描摘要（文件/目录/字节数、截断与预算标记、
+    类型与扩展名计数、入口/清单文件）。
+  - `ContextMetadata`：builder 版本、各来源时间、`counts`、`source_errors`、
+    `sources`、`budget`。
+  - `to_dict` / `to_json`（键排序、稳定输出）/ `from_dict` / `from_json`
+    支持完整往返；`knowledge_completeness`（`complete` / `partial`）随上下文
+    一起序列化，消费者不会把被预算裁剪的列表误认为完整数据。
+- `app/projects/context_builder.py`：`ContextBuilder.build(project, profile=,
+  knowledge=, git_snapshot=, *, budget=)`
+  - 纯组装：输入为 `ProjectRecord` / `ProfileRecord` / `KnowledgeRecord` /
+    `GitSnapshotRecord` 或等价 dict；不持有 Session、不访问 Repository、
+    不调用 Scanner / GitAnalyzer / Adapter / AI Provider、不读文件、不修改输入。
+  - 缺数据源 → 空分区 + warning；格式异常字段 → 安全降级 + warning /
+    `source_errors`，单个来源失败不影响其他来源；无可用 project 时抛
+    `ContextBuilderInputError`。
+  - 确定性：知识按 `(id, knowledge_type, title)` 排序，入口/清单文件排序，
+    技术栈沿用 B3 顺序，相同输入产生逐字节相同的 JSON。
+  - `ContextBudget(max_chars=, hard_max_chars=)`：按 `len(to_json())` 计量
+    （不引入 Tokenizer、不调用模型）。`max_chars` 为目标值，`hard_max_chars`
+    为绝对上限。超目标后按「可选元数据 → Git 细节 → 结构细节 → 技术栈」顺序
+    裁剪并记录 warning 与 `metadata.budget.trimmed`；项目基础信息永不裁剪。
+    知识在硬上限内保持完整（超目标时给出说明），超过硬上限才从末尾收缩，
+    并设置 `knowledge_completeness="partial"`、在 `metadata.budget` 记录
+    `knowledge_entries_total / kept / dropped`、产生明确 warning——从不静默
+    截断。受保护内容本身超出目标时原样返回并附 warning。
+  - 预算记账（`metadata.budget`）与 warning 本身也计入序列化大小，因此每一步
+    都在最终 warning 列表下精确复测；适配提示不写入自测大小，避免自指。
+- `tests/test_context_builder.py`（70 项）：基础构建、多数据源组合、
+  数据完整性、异常与兼容、上下文预算、架构边界。
+
+修改：
+- `app/projects/__init__.py`：导出 `ContextBuilder`、`ContextBudget`、
+  `ContextBuilderInputError`、`DEFAULT_MAX_CONTEXT_CHARS`、
+  `CONTEXT_BUILDER_VERSION` 及 Context DTO（纯增量）。
+
+未修改：数据库 Schema、`app/ai/**`、`app/main.py`、`app/ui/**`、
+Service、Scanner、Git Analyzer、Adapter，以及受保护文件
+`docs/reports/P1_4_A_COMMIT_FINAL_REVIEW_BUNDLE.md`。
+
+测试：`pytest` → 449 passed, 8 skipped（457 collected）。
 
 ### P1.4-B3 Stack Detector
 
