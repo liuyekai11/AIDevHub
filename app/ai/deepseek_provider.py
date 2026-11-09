@@ -97,13 +97,15 @@ class DeepSeekProvider(BaseProvider):
                 "transport": transport}
 
     def _parse_chat_response(self, response: Any, model: str, elapsed: float,
-                             transport: str, http_status: int | None = None) -> Dict[str, Any]:
+                             transport: str, http_status: int | None = None,
+                             max_tokens: int | None = None) -> Dict[str, Any]:
         result = self._new_chat_result(model, transport)
         result["elapsed"] = elapsed
         result["http_status"] = http_status
         choices, result["usage"] = self._extract_response(response)
         if not choices:
             result["error"] = "invalid_response"
+            self._log_usage(result, max_tokens)
             return result
         choice = choices[0]
         message = self._field(choice, "message", None)
@@ -122,7 +124,29 @@ class DeepSeekProvider(BaseProvider):
             result["error"] = "empty_content"
         else:
             result["success"] = True
+        self._log_usage(result, max_tokens)
         return result
+
+    @staticmethod
+    def _log_usage(result: Dict[str, Any], max_tokens: int | None) -> None:
+        """Log token usage metadata only — never prompt, answer or key.
+
+        Fields the API did not return are logged as ``None`` rather than a
+        guessed value, so the log always says what was actually measured.
+        """
+        usage = result.get("usage") if isinstance(result.get("usage"),
+                                                  dict) else {}
+        details = usage.get("completion_tokens_details")
+        reasoning = details.get("reasoning_tokens") \
+            if isinstance(details, dict) else None
+        logger.info(
+            "DeepSeek chat usage: model=%s finish_reason=%s success=%s "
+            "max_tokens=%s prompt_tokens=%s completion_tokens=%s "
+            "reasoning_tokens=%s transport=%s http_status=%s",
+            result.get("model"), result.get("finish_reason"),
+            result.get("success"), max_tokens, usage.get("prompt_tokens"),
+            usage.get("completion_tokens"), reasoning,
+            result.get("transport"), result.get("http_status"))
 
     @staticmethod
     def _http_error(status_code: int) -> str:
@@ -214,7 +238,9 @@ class DeepSeekProvider(BaseProvider):
             try:
                 response = self.client.chat.completions.create(**payload)
                 return self._parse_chat_response(response, model,
-                                                 time.monotonic() - started, transport)
+                                                 time.monotonic() - started,
+                                                 transport,
+                                                 max_tokens=max_tokens)
             except Exception as error:
                 logger.warning("DeepSeek SDK chat request failed")
                 result["elapsed"] = time.monotonic() - started
@@ -228,8 +254,10 @@ class DeepSeekProvider(BaseProvider):
                                      json=payload, timeout=self.timeout)
             elapsed = time.monotonic() - started
             if response.status_code == 200:
-                return self._parse_chat_response(response.json(), model, elapsed,
-                                                 transport, response.status_code)
+                return self._parse_chat_response(response.json(), model,
+                                                 elapsed, transport,
+                                                 response.status_code,
+                                                 max_tokens=max_tokens)
             result["elapsed"] = elapsed
             result["http_status"] = response.status_code
             result["error"] = self._http_error(response.status_code)

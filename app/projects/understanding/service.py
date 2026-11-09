@@ -46,9 +46,11 @@ from .prompts import PROMPT_VERSION, build_prompt
 
 logger = logging.getLogger(__name__)
 
-#: Completion size for one understanding. The JSON has 8 sections; a small
-#: cap would truncate the answer, which the provider reports as ``truncated``.
-DEFAULT_MAX_TOKENS = 3000
+#: Completion size for one understanding. The JSON has 8 sections, and the
+#: model's reasoning tokens are counted against this same budget, so a small
+#: cap truncates the answer (the provider reports ``truncated``). Measured
+#: against a ~9.6k-char prompt, 3000 was not enough; 8000 is the Fix-1 value.
+DEFAULT_MAX_TOKENS = 8000
 
 #: Fixed sampling temperature: understanding is analysis, not creativity.
 DEFAULT_TEMPERATURE = 0.2
