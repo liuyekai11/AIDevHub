@@ -4,6 +4,67 @@
 
 ## [未发布] - 2026-11-09
 
+### P1.4-B5 Project Context Reader
+
+新增：
+- `app/projects/context_reader.py`：`ProjectContextReader.read(project_id, *,
+  include_knowledge=True, include_git=True, budget=None, git_snapshot_id=None,
+  session=None, read_at=None) -> ContextReadResult`
+  - 统一读取入口：按 `project_id` 从数据库读取 Project、Profile、Knowledge、
+    最近一条有效 Git Snapshot，并把其中持久化的 `detected_stack` 与
+    `structure_summary` 作为输入交给 B4 `ContextBuilder.build()`；不重新实现
+    组装逻辑。只读取，不扫描文件、不运行 Git 命令、不重新识别技术栈、不联网、
+    不调用 AI、不刷新快照。
+  - 读取来源全部经由既有 Repository：`ProjectRepository.get`、
+    `ProfileRepository.get_by_project`、`KnowledgeRepository.list_by_project`
+    （按 `id` 升序）、`GitSnapshotRepository.list_by_project`
+    （`captured_at DESC, id DESC`）。最新快照取该顺序中第一条
+    `status_summary` 可用的记录；不可用则顺延下一条；指定
+    `git_snapshot_id` 时用 `GitSnapshotRepository.get` 校验归属
+    （他项目的快照 → `ProjectNotFoundError`）。
+  - 项目不存在时抛 `ProjectNotFoundError`（不构造伪 Project、不返回空上下文）；
+    仅创建 project 不存在的其他数据也不再报错。
+  - 数据库查询失败：该来源及后续未尝试来源标记 `failed`，其余已读取来源
+    照常返回；Project 本身读取失败时抛 `ProjectNotFoundError`（消息含原因）。
+  - Profile 缺失继续读取，不自动创建 Profile、不写入任何数据。
+  - Knowledge 只读：按存储顺序返回，逐字保留，不与自动探测数据混合；
+    单条数据形状损坏不丢弃其余条目。
+  - `ContextReadOptions`（冻结）：`include_knowledge` / `include_git` /
+    `budget` / `git_snapshot_id`，可序列化。
+  - `ContextReadResult`（冻结）：`project_id`、`context`（B4
+    `ProjectContext`）、`status`、`completeness`、`missing_sources`、
+    `sources`、`warnings`、`read_at`、`reader_version`、`options`；
+    属性 `is_complete` / `project` / `knowledge_completeness` /
+    `knowledge_is_partial`；`to_dict` / `to_json` / `from_dict` /
+    `from_json` 完整往返。`knowledge_completeness` 原样转发 B4 的值，
+    不覆盖、不重新推断。
+  - 来源状态：`read`（有可用数据）/ `not_collected`（从未扫描或从未识别）/
+    `absent`（库中无记录）/ `invalid`（记录存在但部分不可用，其余可用）/
+    `failed`（查询异常）/ `skipped`（调用方排除）。
+  - 总体状态：`complete`（六个来源全部 `read` 且知识未被预算收缩）/
+    `partial`（有缺失、异常或知识收缩）/ `no_data`（项目存在但可选来源全部
+    未采集）。知识为空是 `absent` 而非失败；无 Git Snapshot 不代表项目缺失；
+    未扫描不代表项目损坏。
+  - `read:` 前缀 warning 说明来源状态（未存储 / 未采集 / 数据不可用 /
+    查询失败）；Builder 给出的 `profile:` / `knowledge:` / `git:` warning
+    会把对应来源降级为 `invalid`；预算收缩知识时额外给出
+    `read: knowledge was shortened to fit the budget` 注释，状态为 `partial`。
+  - Session：未传入 `session` 时由 Reader 自己打开并 `rollback()` + `close()`
+    （从不提交）；传入调用方会话时只使用、不提交、不回滚、不关闭。
+  - 预算直接转发 B4 `ContextBudget`：调用方传入优先，其次 Reader 的
+    `default_budget`，都没有则不设预算（与 B4 默认一致）；不重新实现裁剪算法。
+- `tests/test_context_reader.py`（66 项）：基础读取、多来源整合、最新快照
+  选择、数据完整性、异常与降级、预算与状态、架构边界、多项目隔离、
+  数据量与耗时、重复读取稳定性、磁盘到上下文的完整链路。
+
+修改：
+- `app/projects/__init__.py`：导出 `ProjectContextReader`、
+  `ContextReadResult`、`ContextReadOptions`、`CONTEXT_READER_VERSION`
+  （纯增量）。
+
+未修改：数据库 Schema、`app/ai/**`、`app/main.py`、`app/ui/**`、
+Service、Scanner、Git Analyzer、Adapter、`ContextBuilder`，以及受保护文件
+
 ### P1.4-B4 Context Builder
 
 新增：

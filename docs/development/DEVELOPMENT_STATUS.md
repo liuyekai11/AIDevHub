@@ -18,7 +18,7 @@
 | P1.4-B2 | Git Analyzer（分支 / HEAD / 工作区 / 远程 / 最近提交） | 完成（本地提交，待验收） |
 | P1.4-B3 | Stack Detector（Python / Unity / Web 多技术栈识别） | 完成（本地提交，待验收） |
 | P1.4-B4 | Context Builder（统一 `ProjectContext` 组装 + 字符预算） | 完成（本地提交，待验收） |
-| P1.4-B5+ | Context Reader（数据库读取与上下文状态判断） | 未开始 |
+| P1.4-B5 | Context Reader（数据库读取与上下文状态判断） | 完成（本地提交，待验收） |
 
 ## 当前能力
 
@@ -78,19 +78,45 @@
   `hard_max_chars` 为绝对上限；按「元数据 → Git → 结构 → 技术栈」有序裁剪可选
   信息，项目基础信息永不裁剪；知识只在超过硬上限（未设置时为目标值）时从末尾
   收缩，并置 `knowledge_completeness="partial"`、在 `metadata.budget` 计数、
-  给出 warning，从不静默截断。B5 负责读取数据与判断上下文状态。
+  给出 warning，从不静默截断。
+- **上下文读取（P1.4-B5）**：`app.projects.context_reader.ProjectContextReader`
+  是业务层读取项目上下文的唯一入口，
+  `read(project_id, *, include_knowledge=True, include_git=True, budget=None,
+  git_snapshot_id=None, session=None) -> ContextReadResult`。它从数据库读取
+  Project、Profile（含 `detected_stack` 与 `structure_summary`）、Knowledge、
+  最近一条有效 Git Snapshot，转换成 B4 的输入并调用 `ContextBuilder.build()`；
+  不扫描文件、不运行 Git、不重新识别技术栈、不刷新快照、不联网、不调用 AI。
+  项目不存在抛 `ProjectNotFoundError`；Profile 缺失继续读取且不自动创建；
+  Knowledge 只读、按存储顺序逐字返回；最新快照按 Repository 的
+  `captured_at DESC, id DESC` 选取，`status_summary` 不可用则顺延。
+  - `ContextReadResult`：`project_id`、`context`、`completeness`
+    （`complete` / `partial` / `no_data`）、`status`（项目行读取结果）、
+    `missing_sources`、`sources`（六来源各自的 `read` / `not_collected` /
+    `absent` / `invalid` / `failed` / `skipped`）、`warnings`、`read_at`、
+    `reader_version`、`options`，可 JSON 往返；`knowledge_completeness`
+    原样转发 B4，不覆盖。
+  - 状态规则：知识为空 ≠ 失败；无 Git Snapshot ≠ 项目缺失；未扫描 ≠ 项目
+    损坏；区分「未采集 / 不存在 / 读取失败」；Builder 的 `profile:` /
+    `knowledge:` / `git:` warning 把来源降级为 `invalid`；预算收缩知识时
+    状态为 `partial` 并给出 `read:` 注释。
+  - Session：自开自关（`rollback()` + `close()`，从不提交）；调用方传入的
+    会话只使用、不提交、不回滚、不关闭。整次读取只执行 SELECT。
+  - 预算：直接转发 `ContextBudget`，调用方 > Reader 默认 > 不设（与 B4 一致）。
+  - 数据量（本机测试）：1 / 100 / 1000 条 Knowledge 单次读取约
+    4.9 / 7.1 / 36.2 ms（含 B4 组装与序列化）。
 
 ## 测试状态
 
 ```text
 .venv\Scripts\python.exe -m pytest -q
-449 passed, 8 skipped in 45.8s   (457 collected)
+515 passed, 8 skipped in 121.3s   (523 collected)
 ```
 
 | 测试文件 | 用例数 |
 | --- | --- |
 | test_ai_provider.py | 2 |
 | test_context_builder.py | 70 |
+| test_context_reader.py | 66 |
 | test_config.py | 1 |
 | test_database.py | 1 |
 | test_database_migration.py | 13 |
@@ -108,7 +134,7 @@
 | test_provider_manager.py | 62 |
 | test_stack_detector.py | 57（3 跳过） |
 | test_stack_service.py | 16 |
-| **合计** | **457 收集 / 449 通过 / 8 跳过** |
+| **合计** | **523 收集 / 515 通过 / 8 跳过** |
 
 数据库测试全部使用 `tmp_path` 下的独立 SQLite 文件与独立 Engine / SessionFactory，
 用例结束 `dispose()`；不会读写 `data/ai_dev_hub.db`。
@@ -151,3 +177,6 @@
   数据读取与上下文状态判断属于 B5。
 - 用户 Knowledge 只能读取与组织，不得改写、替换或静默丢弃；预算导致收缩时
   必须置 `knowledge_completeness="partial"` 并留下计数与 warning。
+- 项目上下文的读取统一由 `ProjectContextReader.read()` 完成：不得在上层重复
+  组合 Repository、不得在 Reader 内重新实现 B4 组装或预算算法、不得隐式扫描
+  / 运行 Git / 重新识别技术栈 / 刷新快照；B5 只读取，任何阶段都不写库。
