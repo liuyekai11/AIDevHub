@@ -34,7 +34,7 @@ from . import presenters as view
 class ContextPage(QWidget):
     """Pick a project, read its context, show status + JSON."""
 
-    def __init__(self, services: AppServices, parent: "QWidget | None" = None):
+    def __init__(self, services: AppServices, parent: QWidget = None):
         super().__init__(parent)
         self._services = services
         self._setup_ui()
@@ -91,6 +91,7 @@ class ContextPage(QWidget):
             index = self.project_box.findData(current)
             if index >= 0:
                 self.project_box.setCurrentIndex(index)
+            # else: the project is gone; the combo selects its first item.
 
     def _fill(self, pairs) -> None:
         self.status_table.setRowCount(0)

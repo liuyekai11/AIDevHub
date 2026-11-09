@@ -332,6 +332,130 @@ def test_close_cancels_background_work(app, fake_services):
 
 
 # ----------------------------------------------------------------------
+# Fix-1: project list refresh on navigation
+# ----------------------------------------------------------------------
+def _combo_ids(page) -> list:
+    box = page.project_box
+    return [box.itemData(index) for index in range(box.count())]
+
+
+def test_navigation_refreshes_project_lists_after_add(app, fake_services,
+                                                      project_dir):
+    """A project added on Projects appears without restarting the app."""
+    services, _ai = fake_services
+    window = MainWindow(services)
+    try:
+        context_page = window.pages[1]
+        understanding_page = window.pages[2]
+        assert _combo_ids(context_page) == []
+        assert _combo_ids(understanding_page) == []
+
+        record = services.add_project(str(project_dir))
+        assert _combo_ids(context_page) == []  # nothing refreshes implicitly
+
+        window.nav.setCurrentRow(1)  # Context
+        assert _combo_ids(context_page) == [record.id]
+        assert context_page.project_box.currentData() == record.id
+
+        window.nav.setCurrentRow(2)  # Understanding
+        assert _combo_ids(understanding_page) == [record.id]
+        assert understanding_page.project_box.currentData() == record.id
+    finally:
+        window.close()
+        app.processEvents()
+
+
+def test_navigation_refresh_keeps_the_selected_project(app, fake_services,
+                                                       tmp_path):
+    services, _ai = fake_services
+    first = services.add_project(str(_project(tmp_path, "a")))
+    second = services.add_project(str(_project(tmp_path, "b")))
+    window = MainWindow(services)
+    try:
+        page = window.pages[1]
+        window.nav.setCurrentRow(1)
+        assert _combo_ids(page) == [first.id, second.id]
+        page.project_box.setCurrentIndex(page.project_box.findData(second.id))
+
+        window.nav.setCurrentRow(3)
+        window.nav.setCurrentRow(1)
+        assert page.project_box.currentData() == second.id
+    finally:
+        window.close()
+        app.processEvents()
+
+
+def test_refresh_falls_back_when_selected_project_is_gone(app, fake_services,
+                                                          tmp_path):
+    services, _ai = fake_services
+    first = services.add_project(str(_project(tmp_path, "a")))
+    second = services.add_project(str(_project(tmp_path, "b")))
+    page = ContextPage(services)
+    try:
+        page.project_box.setCurrentIndex(page.project_box.findData(second.id))
+        assert page.project_box.currentData() == second.id
+        # Simulate the selected project no longer being listed.
+        page._services = _ServicesView(services, [first])
+        page.refresh_projects()
+        assert _combo_ids(page) == [first.id]
+        assert page.project_box.currentData() == first.id
+    finally:
+        page.close()
+
+
+def test_refresh_with_read_failure_does_not_raise(app, fake_services):
+    services, _ai = fake_services
+    page = UnderstandingPage(services)
+
+    class _Broken:
+        def list_projects(self):
+            raise RuntimeError("database is locked")
+
+    try:
+        page._services = _Broken()
+        page.refresh_projects()
+        assert page.project_box.count() == 0
+        assert "读取项目列表失败" in page.hint.text()
+    finally:
+        page.close()
+
+
+def test_navigation_refresh_failure_does_not_break_switching(
+        app, fake_services):
+    services, _ai = fake_services
+    window = MainWindow(services)
+    try:
+        page = window.pages[1]
+
+        def broken():
+            raise RuntimeError("boom")
+
+        page.refresh_projects = broken
+        window.nav.setCurrentRow(4)
+        window.nav.setCurrentRow(1)
+        assert window.work_area.currentWidget() is page
+    finally:
+        window.close()
+        app.processEvents()
+
+
+def _project(tmp_path, name):
+    path = tmp_path / name
+    path.mkdir()
+    return path
+
+
+class _ServicesView:
+    """AppServices stand-in whose project list is fixed."""
+
+    def __init__(self, services, projects):
+        self._projects = list(projects)
+
+    def list_projects(self):
+        return list(self._projects)
+
+
+# ----------------------------------------------------------------------
 # Projects page
 # ----------------------------------------------------------------------
 def test_projects_page_lists_registered_projects(app, fake_services,

@@ -149,6 +149,7 @@ class UnderstandingPage(QWidget):
             index = self.project_box.findData(current)
             if index >= 0:
                 self.project_box.setCurrentIndex(index)
+            # else: the project is gone; the combo selects its first item.
 
     # ------------------------------------------------------------------
     def _run_clicked(self) -> None:

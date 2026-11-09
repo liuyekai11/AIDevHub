@@ -77,7 +77,7 @@ class MainWindow(QtWidgets.QMainWindow):
         placeholder.setAlignment(QtCore.Qt.AlignCenter)
         placeholder.setWordWrap(True)
         index_for = {}
-        for _label, key in NAV_ITEMS:
+        for _row, (_label, key) in enumerate(NAV_ITEMS):
             if key is None:
                 index_for.setdefault(None, self.work_area.addWidget(
                     placeholder))
@@ -96,8 +96,28 @@ class MainWindow(QtWidgets.QMainWindow):
         self.nav.currentRowChanged.connect(self._on_navigation)
 
     def _on_navigation(self, row: int) -> None:
-        if 0 <= row < len(self._nav_indexes):
-            self.work_area.setCurrentIndex(self._nav_indexes[row])
+        if not (0 <= row < len(self._nav_indexes)):
+            return
+        self.work_area.setCurrentIndex(self._nav_indexes[row])
+        # Pages that list projects are built before any project exists and
+        # never see a project added on the Projects page, so they reload the
+        # list each time the navigation changes. ProjectsPage appends to
+        # `self.pages` too but has no refresh_projects and is unaffected.
+        self._refresh_page_projects()
+
+    def _refresh_page_projects(self) -> None:
+        """Reload the project combo of Context and Understanding pages.
+
+        Each page keeps the selected project id when it still exists and
+        otherwise falls back to its first item (:meth:`refresh_projects`).
+        """
+        for page in self.pages:
+            refresh = getattr(page, "refresh_projects", None)
+            if callable(refresh):
+                try:
+                    refresh()
+                except Exception:  # noqa: BLE001 - navigation never raises
+                    pass
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt override
         """The window, not each page, owns the cancel signal."""
