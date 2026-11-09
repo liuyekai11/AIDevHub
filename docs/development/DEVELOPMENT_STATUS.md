@@ -19,6 +19,7 @@
 | P1.4-B3 | Stack Detector（Python / Unity / Web 多技术栈识别） | 完成（本地提交，待验收） |
 | P1.4-B4 | Context Builder（统一 `ProjectContext` 组装 + 字符预算） | 完成（本地提交，待验收） |
 | P1.4-B5 | Context Reader（数据库读取与上下文状态判断） | 完成（本地提交，待验收） |
+| P1.5-A | AI 项目理解（概览 / 技术栈 / 架构 / 模块 / 依赖 / 状态 / 风险） | 完成（本地提交，待验收） |
 
 ## 当前能力
 
@@ -105,11 +106,30 @@
   - 数据量（本机测试）：1 / 100 / 1000 条 Knowledge 单次读取约
     4.9 / 7.1 / 36.2 ms（含 B4 组装与序列化）。
 
+- **AI 项目理解（P1.5-A）**：`app.projects.understanding.ProjectUnderstandingService`
+  以 `AIService` 与 `ProjectContextReader` 为唯一依赖，
+  `understand(project_id, *, model=None, budget=None, max_tokens=None,
+  temperature=None) -> ProjectUnderstandingResult`。链路为 Reader → 上下文 →
+  Prompt → `AIService.chat()` → ProviderManager → Provider → 解析校验 → 结果。
+  不查库、不读文件、不扫描、不运行 Git、不重新识别技术栈；模型选择只经
+  `AIService` / ProviderManager，业务代码不含模型名。
+  - 结果分区：`overview`、`technical_stack_analysis`、`architecture`、
+    `core_modules`、`dependencies`、`project_status`、`risks`、
+    `recommendations`，外加 `context_completeness` / `knowledge_completeness` /
+    `context_warnings` / `model_info` / `generated_at`，可 JSON 往返。
+  - 每条结论带证据等级：`detected`（必须引用已存储事实）、`knowledge`
+    （必须对应已存储知识）、`inferred`（AI 推断）、`unknown`（无依据）。
+    未引用证据的 `detected` / `knowledge` 一律降为 `inferred`。
+  - 失败语义：项目不存在 → `ProjectNotFoundError`；Provider 失败（超时 /
+    限流 / 鉴权 / 空内容）→ `UnderstandingProviderError`（稳定错误码）；
+    模型输出不可用 → `UnderstandingFormatError`。日志不含 Prompt、Key、响应正文。
+  - 结果不落库、不新增 Schema；可对同一项目重复生成。
+
 ## 测试状态
 
 ```text
 .venv\Scripts\python.exe -m pytest -q
-515 passed, 8 skipped in 121.3s   (523 collected)
+588 passed, 8 skipped in 70.2s   (596 collected)
 ```
 
 | 测试文件 | 用例数 |
@@ -117,6 +137,7 @@
 | test_ai_provider.py | 2 |
 | test_context_builder.py | 70 |
 | test_context_reader.py | 66 |
+| test_project_understanding.py | 73 |
 | test_config.py | 1 |
 | test_database.py | 1 |
 | test_database_migration.py | 13 |
@@ -134,7 +155,7 @@
 | test_provider_manager.py | 62 |
 | test_stack_detector.py | 57（3 跳过） |
 | test_stack_service.py | 16 |
-| **合计** | **523 收集 / 515 通过 / 8 跳过** |
+| **合计** | **596 收集 / 588 通过 / 8 跳过** |
 
 数据库测试全部使用 `tmp_path` 下的独立 SQLite 文件与独立 Engine / SessionFactory，
 用例结束 `dispose()`；不会读写 `data/ai_dev_hub.db`。
@@ -180,3 +201,6 @@
 - 项目上下文的读取统一由 `ProjectContextReader.read()` 完成：不得在上层重复
   组合 Repository、不得在 Reader 内重新实现 B4 组装或预算算法、不得隐式扫描
   / 运行 Git / 重新识别技术栈 / 刷新快照；B5 只读取，任何阶段都不写库。
+- AI 理解只能经 `AIService` → `ProviderManager` 调用模型：业务层不得直接
+  实例化 Provider、不得硬编码模型名、不得在日志或结果中输出 Prompt 原文、
+  API Key 或响应正文；AI 推断与已检测事实必须通过证据等级区分。

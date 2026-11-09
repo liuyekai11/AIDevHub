@@ -2,8 +2,9 @@
 
 Exports cover the services, repositories, the scanner, the Git analyzer,
 the stack-detection adapters, the Context Builder that assembles stored data
-into a :class:`ProjectContext`, and the Context Reader that reads a project
-from the database and returns one.
+into a :class:`ProjectContext`, the Context Reader that reads a project from
+the database and returns one, and the AI understanding service that turns
+that context into a structured explanation.
 """
 
 from .context import (
@@ -60,6 +61,16 @@ from .context_reader import (
     ContextReadResult,
     ProjectContextReader,
 )
+from .understanding import (
+    EvidenceItem,
+    ModuleSummary,
+    ProjectUnderstandingResult,
+    ProjectUnderstandingService,
+    UnderstandingError,
+    UnderstandingFormatError,
+    UnderstandingOptions,
+    UnderstandingProviderError,
+)
 from .service import ProjectContextService, ProjectService
 from .scanner import (
     ProjectScanner,
@@ -81,13 +92,21 @@ __all__ = [
     "ContextReadOptions",
     "ContextReadResult",
     "DEFAULT_MAX_CONTEXT_CHARS",
+    "EvidenceItem",
+    "ModuleSummary",
     "GitSection",
     "KnowledgeEntry",
     "ProfileSection",
     "ProjectBasicInfo",
     "ProjectContext",
     "ProjectContextReader",
+    "ProjectUnderstandingResult",
+    "ProjectUnderstandingService",
     "StructureSection",
+    "UnderstandingError",
+    "UnderstandingFormatError",
+    "UnderstandingOptions",
+    "UnderstandingProviderError",
     "TechnicalStackEntry",
     "STACK_KINDS",
     "StackDetector",

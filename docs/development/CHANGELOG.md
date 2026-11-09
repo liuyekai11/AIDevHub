@@ -4,6 +4,72 @@
 
 ## [未发布] - 2026-11-09
 
+### P1.5-A AI 项目理解
+
+新增：
+- `app/projects/understanding/`：基于 P1.4 上下文的 AI 项目理解能力
+  - `service.py`：`ProjectUnderstandingService(ai_service=, reader=None,
+    default_budget=None).understand(project_id, *, model=None, budget=None,
+    max_tokens=None, temperature=None) -> ProjectUnderstandingResult`
+    - 链路：`ProjectContextReader.read()` → `ContextBuilder`（由 Reader 内部
+      调用）→ Prompt → `AIService.chat()` → `ProviderManager` → Provider →
+      JSON 解析与校验 → 结构化结果。服务自身不查库、不读文件、不扫描、
+      不运行 Git、不重新识别技术栈。
+    - 模型只经 `AIService.chat(model=...)` 选择；不指定时使用
+      `settings.default_model`；业务代码不出现模型名、不直接调用 Provider。
+    - 预算：`budget`（或服务默认）原样转发给 Reader/B4，不重新实现裁剪；
+      上下文被裁剪时结果中的 `knowledge_completeness` /
+      `context_completeness` / `context_warnings` 如实反映。
+    - 异常：项目不存在 → `ProjectNotFoundError`（Reader）；Provider 失败
+      （超时、限流、鉴权、空内容、截断等）→ `UnderstandingProviderError`
+      （携带稳定 `code`，不含异常原文或凭据）；模型输出不可用 →
+      `UnderstandingFormatError`（必要字段缺失、非 JSON、非对象、条目形状
+      错误；消息只附 ≤200 字截断片段）。
+    - 日志只记录错误码，不记录 Prompt、API Key 或响应正文。
+  - `models.py`：`ProjectUnderstandingResult`
+    （`schema_version` / `project_id` / `project_name` / `overview` /
+    `architecture` / `technical_stack_analysis` / `core_modules` /
+    `dependencies` / `project_status` / `risks` / `recommendations` /
+    `context_completeness` / `knowledge_completeness` / `context_warnings` /
+    `model_info` / `generated_at`），`to_dict` / `to_json` / `from_dict` /
+    `from_json` 稳定往返，字段顺序固定。
+    - `EvidenceItem`（`text` / `evidence` / `basis`）与 `ModuleSummary`
+      （`name` / `roles` / `evidence` / `basis`）。
+    - 证据等级：`detected`（扫描器 / 技术栈识别 / Git 写入的事实）、
+      `knowledge`（用户维护的知识）、`inferred`（AI 推断）、`unknown`
+      （无依据）。服务只降级不升级：`detected` 必须引用至少一条已存储事实
+      （技术栈名 / 证据文件 / 清单文件 / 结构摘要 / Git 字段），`knowledge`
+      必须对应已存储的 Knowledge（标题出现在 `basis` 或正文），否则降为
+      `inferred`；`unknown` 条目不保留 `basis`。
+  - `prompts.py`：固定的中文/英文双语任务说明 + JSON 契约 + 上下文状态；
+    嵌入 `ProjectContext.to_json()` 原文与读取状态（`completeness` /
+    `missing_sources` / `sources` / `warnings`），相同读取产生逐字节相同的
+    Prompt。明确要求：无证据时回答「无法从现有上下文判断」，不得编造目录、
+    模块、架构或风险；Git 状态不等于开发进度。
+  - `parser.py`：容错外壳（允许 markdown 围栏、前后说明文字，提取首个完整
+    JSON 对象）+ 严格内容校验（必需分区 `overview` /
+    `technical_stack_analysis` / `architecture` / `project_status`；可选分区
+    缺省为空；额外字段忽略；重复技术模块名合并）。
+  - `exceptions.py`：`UnderstandingError` / `UnderstandingProviderError` /
+    `UnderstandingFormatError`，均继承 `AIHubError`。
+- `tests/test_project_understanding.py`（73 项）：基础理解、Python / Unity /
+  Web / 多技术栈、Reader 调用与只读、上下文不完整与 Knowledge / Git 传递、
+  Provider 失败 / 超时 / 缺 Key、JSON 错误 / 缺字段 / 多余字段 / 空内容、
+  证据降级、预算、敏感信息、数据不被修改、模型选择、无循环依赖与架构边界、
+  扩展 A–D。
+
+修改：
+- `app/projects/__init__.py`：导出 `ProjectUnderstandingService`、
+  `ProjectUnderstandingResult`、`EvidenceItem`、`ModuleSummary`、
+  `UnderstandingOptions` 及理解相关异常（纯增量）。
+
+结果生命周期：本阶段不持久化理解结果，也不新增或修改数据库 Schema；结果由
+调用方持有，可重复生成，同一项目每次调用都是一次新的 AI 请求。
+
+未修改：数据库 Schema、`app/ai/**`、`app/main.py`、`app/ui/**`、P1.4 的
+Scanner / Git Analyzer / Stack Detector / ContextBuilder /
+ProjectContextReader，以及受保护文件
+
 ### P1.4-B5 Project Context Reader
 
 新增：
