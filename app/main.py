@@ -55,6 +55,8 @@ def main() -> int:
 
     from .ui.main_window import MainWindow
 
+    # The window builds the application's AppServices itself (see
+    # app/ui/app_services.py), so main stays a plain startup sequence.
     window = MainWindow()
     window.show()
     logger.info("Main window shown")
