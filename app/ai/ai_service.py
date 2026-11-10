@@ -62,8 +62,15 @@ class AIService:
 
     def chat(self, prompt: str, *, model: Optional[str] = None,
              max_tokens: int = 64,
-             temperature: Optional[float] = None) -> Dict[str, Any]:
+             temperature: Optional[float] = None,
+             request_options: Optional[Dict[str, Any]] = None
+             ) -> Dict[str, Any]:
         """Send a chat request through the provider owning ``model``.
+
+        ``request_options`` are provider-specific request parameters passed
+        straight to :meth:`BaseProvider.chat` (for DeepSeek: ``thinking`` /
+        ``reasoning_effort``). They are forwarded only when given, so a
+        caller that omits them gets exactly the previous request shape.
 
         Returns the provider's result dict unchanged (success, text,
         transport, error, ...). Raises ProviderError for unknown models or
@@ -71,8 +78,12 @@ class AIService:
         """
         model_id = model or self._settings.default_model
         provider_id, provider = self._manager.resolve(model_id)
+        extras: Dict[str, Any] = {}
+        if request_options:
+            extras["request_options"] = dict(request_options)
         result = provider.chat(model=model_id, prompt=prompt,
-                               max_tokens=max_tokens, temperature=temperature)
+                               max_tokens=max_tokens, temperature=temperature,
+                               **extras)
         if isinstance(result, dict):
             # Merge into a new dict: never mutate the provider's object. A
             # value the provider set wins, as setdefault would have done.

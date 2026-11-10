@@ -20,6 +20,7 @@ from app.projects.context import (
     ScanRunRecord,
 )
 from app.projects.git_analyzer import GitInfo
+from app.projects.understanding.exceptions import UnderstandingProviderError
 from app.projects.understanding.models import (
     EVIDENCE_DETECTED,
     EVIDENCE_INFERRED,
@@ -63,6 +64,26 @@ def test_error_label_translates_known_codes_and_keeps_the_code():
     assert view.error_label("definitely_not_a_code").endswith(
         "definitely_not_a_code）")
     assert view.error_label(None) == "操作失败"
+
+
+def test_error_label_of_new_connection_codes_shows_advice():
+    for code in ("reasoning_exhausted", "connect_timeout", "read_timeout",
+                 "dns_resolution_failed", "connection_refused",
+                 "connection_reset", "proxy_error", "tls_error"):
+        label = view.error_label(code)
+        assert code in label
+        assert "建议" in label
+        assert label.endswith(f"{code}）")
+
+
+def test_error_text_of_reasoning_exhaustion_shows_advice():
+    error = UnderstandingProviderError(
+        "the model spent its output budget on reasoning",
+        code="reasoning_exhausted")
+    text = view.error_text(error)
+    assert "推理耗尽了输出预算" in text
+    assert "建议" in text
+    assert text.endswith("reasoning_exhausted）")
 
 
 # ----------------------------------------------------------------------

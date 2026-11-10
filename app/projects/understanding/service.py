@@ -16,8 +16,9 @@ this module.
 """
 from __future__ import annotations
 
+import copy
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
@@ -55,6 +56,17 @@ DEFAULT_MAX_TOKENS = 8000
 #: Fixed sampling temperature: understanding is analysis, not creativity.
 DEFAULT_TEMPERATURE = 0.2
 
+#: Provider request options for understanding. Thinking mode is disabled
+#: deliberately: an experiment (Fix-3) measured the model spending
+#: 7638/8000 and 6647/8000 completion tokens on reasoning and returning
+#: truncated JSON, while the same prompt with ``thinking: disabled``
+#: finished in 16.9s with all eight sections. The option is passed per
+#: call, so no other AI feature changes its request shape.
+DEFAULT_REQUEST_OPTIONS: Dict[str, Any] = {"thinking": {"type": "disabled"}}
+
+#: Request options that may be echoed into provenance data.
+_PUBLIC_OPTION_KEYS = ("thinking", "reasoning_effort")
+
 
 @dataclass(frozen=True)
 class UnderstandingOptions:
@@ -64,12 +76,15 @@ class UnderstandingOptions:
     budget: Optional[ContextBudget] = None
     max_tokens: int = DEFAULT_MAX_TOKENS
     temperature: float = DEFAULT_TEMPERATURE
+    request_options: Dict[str, Any] = field(
+        default_factory=lambda: _default_options())
 
     def to_dict(self) -> Dict[str, Any]:
         return {"model": self.model,
                 "budget": self.budget.to_dict() if self.budget else None,
                 "max_tokens": self.max_tokens,
-                "temperature": self.temperature}
+                "temperature": self.temperature,
+                "request_options": _public_options(self.request_options)}
 
 
 class ProjectUnderstandingService:
@@ -92,9 +107,14 @@ class ProjectUnderstandingService:
     def understand(self, project_id: int, *, model: Optional[str] = None,
                    budget: Optional[ContextBudget] = None,
                    max_tokens: Optional[int] = None,
-                   temperature: Optional[float] = None
+                   temperature: Optional[float] = None,
+                   request_options: Optional[Dict[str, Any]] = None
                    ) -> ProjectUnderstandingResult:
         """Read the project's context and ask the model to understand it.
+
+        ``request_options`` override the provider request parameters
+        (by default ``{"thinking": {"type": "disabled"}}``); pass ``{}``
+        to fall back to the provider's own defaults.
 
         Raises :class:`~app.core.exceptions.ProjectNotFoundError` when the
         project does not exist (from the reader), and
@@ -108,7 +128,8 @@ class ProjectUnderstandingService:
             max_tokens=DEFAULT_MAX_TOKENS if max_tokens is None
             else int(max_tokens),
             temperature=DEFAULT_TEMPERATURE if temperature is None
-            else float(temperature))
+            else float(temperature),
+            request_options=_default_options(request_options))
         read = self._reader.read(project_id, budget=options.budget)
         prompt = build_prompt(
             context_json=read.context.to_json(),
@@ -129,7 +150,8 @@ class ProjectUnderstandingService:
         try:
             result = self._ai.chat(prompt, model=options.model,
                                    max_tokens=options.max_tokens,
-                                   temperature=options.temperature)
+                                   temperature=options.temperature,
+                                   request_options=options.request_options)
         except ProviderError as error:
             # The provider layer's messages are already credential-free.
             raise UnderstandingProviderError(
@@ -274,9 +296,18 @@ _PROVIDER_MESSAGES = {
     "unauthorized": "the provider rejected the credentials",
     "no_api_key": "the provider is not configured with an API key",
     "truncated": "the model answer was truncated before it finished",
+    "reasoning_exhausted": "the model spent its output budget on reasoning "
+                           "and left no complete answer",
     "empty_content": "the model returned no content",
     "content_filtered": "the model answer was blocked by a content filter",
     "connection_failed": "the provider could not be reached",
+    "connect_timeout": "connecting to the provider timed out",
+    "read_timeout": "the provider did not answer in time",
+    "dns_resolution_failed": "the provider host name could not be resolved",
+    "connection_refused": "the provider refused the connection",
+    "connection_reset": "the connection to the provider was reset",
+    "proxy_error": "the proxy rejected the connection to the provider",
+    "tls_error": "the secure connection to the provider failed",
     "server_error": "the provider reported a server error",
     "invalid_response": "the provider returned an unusable response",
 }
@@ -284,6 +315,25 @@ _PROVIDER_MESSAGES = {
 
 def _provider_message(code: str) -> str:
     return _PROVIDER_MESSAGES.get(code, "the model request failed")
+
+
+def _default_options(request_options: Optional[Dict[str, Any]] = None
+                     ) -> Dict[str, Any]:
+    """A deep copy of the understanding defaults, or of the caller's dict.
+
+    A deep copy keeps ``DEFAULT_REQUEST_OPTIONS`` a constant: editing the
+    nested ``thinking`` dict on a returned options object must not change
+    what the next understanding call sends.
+    """
+    source = DEFAULT_REQUEST_OPTIONS if request_options is None \
+        else request_options
+    return copy.deepcopy(dict(source))
+
+
+def _public_options(request_options: Dict[str, Any]) -> Dict[str, Any]:
+    """Only the echoable request options, for provenance display."""
+    return {key: request_options[key] for key in _PUBLIC_OPTION_KEYS
+            if key in request_options}
 
 
 def _model_info(result: Dict[str, Any], options: UnderstandingOptions,
@@ -307,6 +357,7 @@ def _model_info(result: Dict[str, Any], options: UnderstandingOptions,
 
 __all__ = [
     "DEFAULT_MAX_TOKENS",
+    "DEFAULT_REQUEST_OPTIONS",
     "DEFAULT_TEMPERATURE",
     "ProjectUnderstandingService",
     "UnderstandingOptions",

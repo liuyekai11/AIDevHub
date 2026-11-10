@@ -110,10 +110,12 @@ class MockProvider(BaseProvider):
     def test_connection(self):
         return {"ok": True}
 
-    def chat(self, model, prompt, max_tokens=64, temperature=None):
+    def chat(self, model, prompt, max_tokens=64, temperature=None,
+             request_options=None):
         self.chat_calls.append({"model": model, "prompt": prompt,
                                 "max_tokens": max_tokens,
-                                "temperature": temperature})
+                                "temperature": temperature,
+                                "request_options": request_options})
         return {"provider": "mock", "model": model, "transport": "http",
                 "usage": {"prompt_tokens": 100, "completion_tokens": 200},
                 **dict(self.reply)}

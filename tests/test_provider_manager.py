@@ -33,8 +33,10 @@ class FakeProvider(BaseProvider):
     def test_connection(self):
         return dict(self.connection_result)
 
-    def chat(self, model, prompt, max_tokens=64, temperature=None):
+    def chat(self, model, prompt, max_tokens=64, temperature=None,
+             request_options=None):
         self.chat_calls.append((model, prompt, max_tokens, temperature))
+        self.request_options = request_options
         return {"success": True, "text": f"echo:{prompt}", "transport": "http",
                 "model": model, "provider": self.provider_name}
 
@@ -739,7 +741,8 @@ def test_provider_manager_settings_property_is_read_only():
 class SharedDictProvider(FakeProvider):
     shared_result = {"success": True, "text": "shared"}
 
-    def chat(self, model, prompt, max_tokens=64, temperature=None):
+    def chat(self, model, prompt, max_tokens=64, temperature=None,
+             request_options=None):
         self.chat_calls.append((model, prompt, max_tokens, temperature))
         return self.shared_result
 
@@ -849,7 +852,8 @@ def test_deepseek_recovers_after_raising_check():
 # P1.3-C1: Provider-supplied result fields keep priority through AIService
 # ----------------------------------------------------------------------
 class CustomFieldsProvider(FakeProvider):
-    def chat(self, model, prompt, max_tokens=64, temperature=None):
+    def chat(self, model, prompt, max_tokens=64, temperature=None,
+             request_options=None):
         self.chat_calls.append((model, prompt, max_tokens, temperature))
         return {"success": True, "provider": "custom-provider",
                 "model": "custom-model"}

@@ -34,15 +34,51 @@ ERROR_LABELS: Dict[str, str] = {
     "unauthorized": "Provider 拒绝了凭据，请检查 API Key",
     "no_api_key": "Provider 未配置 API Key",
     "truncated": "模型回答被截断",
+    "reasoning_exhausted": "模型推理耗尽了输出预算",
     "empty_content": "模型返回了空内容",
     "content_filtered": "模型回答被内容过滤器拦截",
     "connection_failed": "无法连接 Provider",
+    "connect_timeout": "连接模型服务超时",
+    "read_timeout": "等待模型响应超时",
+    "dns_resolution_failed": "无法解析模型服务域名",
+    "connection_refused": "模型服务拒绝连接",
+    "connection_reset": "连接被模型服务重置",
+    "proxy_error": "代理导致无法连接模型服务",
+    "tls_error": "与模型服务建立安全连接失败",
     "server_error": "Provider 服务端错误",
     "invalid_response": "Provider 返回了不可用的响应",
     "request_failed": "模型请求失败",
     "provider_failed": "模型请求失败",
     "provider_unavailable": "Provider 不可用（检查模型配置或 API Key）",
     "invalid_provider_result": "Provider 返回了意外结果",
+}
+
+#: Next step shown after the label, so a user can act on the error instead
+#: of only reading its name. Kept separate from the label: the label names
+#: the problem, the advice says what to do.
+ERROR_ADVICE: Dict[str, str] = {
+    "timeout": "建议：稍后重试，或检查网络与代理设置。",
+    "rate_limited": "建议：等待一段时间后重试。",
+    "unauthorized": "建议：核对 .env 中的 API Key 是否有效。",
+    "no_api_key": "建议：在 .env 中配置 DEEPSEEK_API_KEY 后重启。",
+    "truncated": "建议：重试一次；若持续出现，请检查上下文是否过大。",
+    "reasoning_exhausted": "建议：重试一次；该请求已关闭推理模式，若仍出现请稍后重试。",
+    "empty_content": "建议：重试一次。",
+    "content_filtered": "建议：调整项目知识或上下文内容后重试。",
+    "connection_failed": "建议：检查网络连接与代理设置后重试。",
+    "connect_timeout": "建议：检查网络连接或代理后重试。",
+    "read_timeout": "建议：稍后重试；网络较慢时可增大超时设置。",
+    "dns_resolution_failed": "建议：检查网络与 DNS，或确认 DEEPSEEK_BASE_URL 正确。",
+    "connection_refused": "建议：确认 DEEPSEEK_BASE_URL 正确，并检查防火墙或代理。",
+    "connection_reset": "建议：稍后重试；若持续出现请检查代理或 VPN。",
+    "proxy_error": "建议：检查系统代理或 HTTP(S)_PROXY 设置。",
+    "tls_error": "建议：检查系统证书与代理，或确认 DEEPSEEK_BASE_URL 为 https。",
+    "server_error": "建议：稍后重试。",
+    "invalid_response": "建议：稍后重试；若持续出现请检查网关配置。",
+    "request_failed": "建议：稍后重试。",
+    "provider_failed": "建议：稍后重试。",
+    "provider_unavailable": "建议：检查模型配置与 API Key 后重试。",
+    "invalid_provider_result": "建议：稍后重试。",
 }
 
 
@@ -55,10 +91,17 @@ def text(value: Any) -> str:
 
 
 def error_label(code: Optional[str]) -> str:
-    """Human text plus the stable code, without leaking exception text."""
+    """Human text, the next step, and the stable code.
+
+    Never includes exception text. The code stays visible untranslated so a
+    user can report it exactly.
+    """
     if not code:
         return "操作失败"
     label = ERROR_LABELS.get(str(code), "操作失败")
+    advice = ERROR_ADVICE.get(str(code))
+    if advice:
+        return f"{label}。{advice}（错误码：{code}）"
     return f"{label}（错误码：{code}）"
 
 
@@ -359,6 +402,15 @@ def model_info_rows(result: Any) -> List[Tuple[str, str]]:
     budget_text = EMPTY
     if budget:
         budget_text = f"max_chars={budget.get('max_chars') or '默认'}"
+    request_options = options.get("request_options")
+    if not isinstance(request_options, dict):
+        request_options = {}
+    thinking = request_options.get("thinking")
+    thinking_mode = "默认"
+    if isinstance(thinking, dict):
+        thinking_mode = text(thinking.get("type")) or "默认"
+    elif isinstance(request_options.get("reasoning_effort"), str):
+        thinking_mode = f"effort={request_options['reasoning_effort']}"
     return [
         ("模型", text(info.get("model"))),
         ("Provider", text(info.get("provider"))),
@@ -370,6 +422,7 @@ def model_info_rows(result: Any) -> List[Tuple[str, str]]:
         ("输出 tokens", text(info.get("completion_tokens"))),
         ("预算", budget_text),
         ("温度", text(options.get("temperature"))),
+        ("推理模式", thinking_mode),
     ]
 
 

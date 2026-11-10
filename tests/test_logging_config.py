@@ -265,8 +265,10 @@ def test_deepseek_usage_record_is_written_to_the_file(log_file):
         "choices": [{"message": {"role": "assistant",
                                  "content": '{"ok": true}'},
                      "finish_reason": "length"}],
+        # Reasoning below the Fix-3 exhaustion threshold: a genuine
+        # mid-answer cut, so the record carries the plain ``truncated``.
         "usage": {"prompt_tokens": 2937, "completion_tokens": 8000,
-                  "completion_tokens_details": {"reasoning_tokens": 7900}}}
+                  "completion_tokens_details": {"reasoning_tokens": 2000}}}
     with patch.object(deepseek_provider.importlib, "import_module",
                       side_effect=ModuleNotFoundError("openai")):
         provider = deepseek_provider.DeepSeekProvider(api_key=secret)
@@ -282,8 +284,9 @@ def test_deepseek_usage_record_is_written_to_the_file(log_file):
     assert len(usage) == 1
     for part in ("model=deepseek-flash", "finish_reason=length",
                  "success=False", "max_tokens=8000", "prompt_tokens=2937",
-                 "completion_tokens=8000", "reasoning_tokens=7900",
-                 "transport=http", "http_status=200"):
+                 "completion_tokens=8000", "reasoning_tokens=2000",
+                 "transport=http", "http_status=200",
+                 "error=truncated"):
         assert part in usage[0]
     assert "PROMPT-BODY" not in text
     assert secret not in text

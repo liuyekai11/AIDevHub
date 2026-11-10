@@ -74,14 +74,29 @@ def test_usage_log_reports_all_metadata(caplog):
 
 def test_usage_log_marks_truncation(caplog):
     caplog.set_level(logging.INFO, logger=deepseek_provider.__name__)
+    # Reasoning below the exhaustion threshold: a genuine mid-answer cut.
     usage = {"prompt_tokens": 10, "completion_tokens": 8000,
-             "completion_tokens_details": {"reasoning_tokens": 7900}}
+             "completion_tokens_details": {"reasoning_tokens": 2000}}
     result = _chat(_response(finish_reason="length", content="partial",
                              usage=usage))
     assert result["error"] == "truncated"
     line = _usage_lines(caplog)[0]
     assert "finish_reason=length" in line
     assert "success=False" in line
+    assert "reasoning_tokens=2000" in line
+
+
+def test_usage_log_marks_reasoning_exhaustion(caplog):
+    caplog.set_level(logging.INFO, logger=deepseek_provider.__name__)
+    # Fix-3 measured 95.5% and 83.1% reasoning share on failed runs; a
+    # share at or above the threshold is reported as reasoning_exhausted.
+    usage = {"prompt_tokens": 10, "completion_tokens": 8000,
+             "completion_tokens_details": {"reasoning_tokens": 7900}}
+    result = _chat(_response(finish_reason="length", content="partial",
+                             usage=usage))
+    assert result["error"] == "reasoning_exhausted"
+    line = _usage_lines(caplog)[0]
+    assert "error=reasoning_exhausted" in line
     assert "reasoning_tokens=7900" in line
 
 
@@ -126,9 +141,11 @@ class _AI:
         self.reply = reply
         self.calls = []
 
-    def chat(self, prompt, *, model=None, max_tokens=64, temperature=None):
+    def chat(self, prompt, *, model=None, max_tokens=64, temperature=None,
+             request_options=None):
         self.calls.append({"model": model, "max_tokens": max_tokens,
-                           "temperature": temperature})
+                           "temperature": temperature,
+                           "request_options": request_options})
         return dict(self.reply)
 
 
@@ -153,7 +170,8 @@ def test_understanding_passes_the_budget_to_the_ai_service():
         service.understand(1)
     assert info.value.code == "truncated"
     assert ai.calls == [{"model": None, "max_tokens": 8000,
-                         "temperature": 0.2}]
+                         "temperature": 0.2,
+                         "request_options": {"thinking": {"type": "disabled"}}}]
 
 
 def test_understanding_still_accepts_an_explicit_budget():
