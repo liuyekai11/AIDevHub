@@ -99,6 +99,8 @@ def app_logger(monkeypatch):
     logger = logging.getLogger("ai-dev-hub-test-main")
     logger.setLevel(logging.DEBUG)
     logger.propagate = False
+    root = logging.getLogger()
+    root_level = root.level
     records = []
 
     class _Collect(logging.Handler):
@@ -110,10 +112,14 @@ def app_logger(monkeypatch):
     # app.main binds the function with ``from ... import setup_logging``,
     # so the name has to be patched there rather than on the source module.
     monkeypatch.setattr(app_main, "setup_logging", lambda: logger)
+    # The application's own DEBUG level normally comes from setup_logging;
+    # with it patched out, enable it here so app.main's messages are emitted.
+    root.setLevel(logging.DEBUG)
     try:
         yield records
     finally:
         logger.removeHandler(handler)
+        root.setLevel(root_level)
 
 
 def _logged_failures(records):
