@@ -1,7 +1,7 @@
 """Main window for AI Dev Hub (GUI-1).
 
-Left navigation switches a ``QStackedWidget`` between the four real pages
-(Projects, Context, Understanding, AI Models). The remaining entries are
+Left navigation switches a ``QStackedWidget`` between the five real pages
+(Projects, Context, Understanding, Assistant, AI Models). The remaining entries are
 kept visible but marked "(后续功能)" and open a placeholder that says so —
 they never pretend to be implemented.
 """
@@ -18,6 +18,7 @@ NAV_ITEMS: Tuple[Tuple[str, Optional[str]], ...] = (
     ("项目 Projects", "projects"),
     ("上下文 Context", "context"),
     ("AI 理解 Understanding", "understanding"),
+    ("AI 助手 Assistant", "assistant"),
     ("AI 模型 Models", "models"),
     ("Dashboard（后续功能）", None),
     ("Tasks（后续功能）", None),
@@ -29,7 +30,7 @@ NAV_ITEMS: Tuple[Tuple[str, Optional[str]], ...] = (
 
 #: Status-bar text for the sections that are only planned.
 PLACEHOLDER_TEXT = ("该页面属于后续功能，本版本尚未实现。\n"
-                    "可用的页面：项目、上下文、AI 理解、AI 模型。")
+                    "可用的页面：项目、上下文、AI 理解、AI 助手、AI 模型。")
 
 
 class MainWindow(QtWidgets.QMainWindow):
@@ -44,11 +45,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self.pages: List[object] = []
         self._setup_ui()
         self.nav.setCurrentRow(0)
+        self.statusBar().showMessage("就绪")
 
     def _setup_ui(self) -> None:
         from .projects_page import ProjectsPage
         from .context_page import ContextPage
         from .understanding_page import UnderstandingPage
+        from .assistant_page import AssistantPage
         from .models_page import ModelsPage
 
         central = QtWidgets.QWidget()
@@ -71,6 +74,7 @@ class MainWindow(QtWidgets.QMainWindow):
             "projects": ProjectsPage,
             "context": ContextPage,
             "understanding": UnderstandingPage,
+            "assistant": AssistantPage,
             "models": ModelsPage,
         }
         placeholder = QtWidgets.QLabel(PLACEHOLDER_TEXT)
@@ -92,7 +96,10 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.setCentralWidget(central)
         self.setStatusBar(QtWidgets.QStatusBar())
-        self.statusBar().showMessage("就绪")
+        # Connect before the initial row is selected (in ``__init__``): Qt
+        # emits ``currentRowChanged`` during ``addItems`` while the status
+        # bar still does not exist, so set the ready message after the page
+        # switch it triggers.
         self.nav.currentRowChanged.connect(self._on_navigation)
 
     def _on_navigation(self, row: int) -> None:

@@ -44,6 +44,7 @@ from app.ui import background  # noqa: E402
 from app.ui import presenters as view  # noqa: E402
 from app.ui.app_services import AppServices  # noqa: E402
 from app.ui.background import BackgroundTask  # noqa: E402
+from app.ui.assistant_page import AssistantPage  # noqa: E402
 from app.ui.context_page import ContextPage  # noqa: E402
 from app.ui.main_window import (  # noqa: E402
     NAV_ITEMS,
@@ -291,30 +292,31 @@ def test_cancelled_background_task_never_runs_its_work():
 # ----------------------------------------------------------------------
 # Main window navigation
 # ----------------------------------------------------------------------
-def test_main_window_builds_four_pages_and_one_placeholder(app, fake_services):
+def test_main_window_builds_five_pages_and_one_placeholder(app, fake_services):
     services, _ai = fake_services
     window = MainWindow(services)
     try:
         nav = window.findChild(QListWidget)
         stack = window.findChild(QStackedWidget)
-        assert nav.count() == len(NAV_ITEMS) == 10
-        assert len(window.pages) == 4
+        assert nav.count() == len(NAV_ITEMS) == 11
+        assert len(window.pages) == 5
         assert isinstance(window.pages[0], ProjectsPage)
         assert isinstance(window.pages[1], ContextPage)
         assert isinstance(window.pages[2], UnderstandingPage)
-        assert isinstance(window.pages[3], ModelsPage)
-        assert stack.count() == 5  # four pages + one shared placeholder
+        assert isinstance(window.pages[3], AssistantPage)
+        assert isinstance(window.pages[4], ModelsPage)
+        assert stack.count() == 6  # five pages + one shared placeholder
 
         labels = [nav.item(row).text() for row in range(nav.count())]
-        assert all("后续功能" in labels[row] for row in range(4, 10))
+        assert all("后续功能" in labels[row] for row in range(5, 11))
 
         # Switching rows switches pages.
-        expected = [0, 1, 2, 3, 4, 4, 4, 4, 4, 4]
+        expected = [0, 1, 2, 3, 4, 5, 5, 5, 5, 5, 5]
         for row, index in enumerate(expected):
             nav.setCurrentRow(row)
             assert stack.currentIndex() == index, f"row {row}"
 
-        nav.setCurrentRow(4)
+        nav.setCurrentRow(5)
         placeholder = stack.currentWidget()
         assert isinstance(placeholder, QLabel)
         assert placeholder.text() == PLACEHOLDER_TEXT

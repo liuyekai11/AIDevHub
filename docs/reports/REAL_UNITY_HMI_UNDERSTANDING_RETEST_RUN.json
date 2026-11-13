@@ -1,0 +1,269 @@
+{
+  "started_at": "2026-11-10T18:43:26.927557",
+  "phase": "3-retest",
+  "code_baseline": "91017f2539fbff0a1073fde77c578c6b4de3d59a",
+  "prompt_version_expected": "1.1",
+  "production_db_before": {
+    "size": 45056,
+    "mtime": "2026-11-09T18:26:27.499313",
+    "sha1": "79e77cb17af06e9b3cc999c1431e8763161a4ea9"
+  },
+  "unity_git_before": {
+    "porcelain": [
+      " M Assets/DeskRes/ScenesRes/Common/Materials/AllDay_Mountain05_Mat.mat",
+      " M Assets/DeskRes/ScenesRes/Common/Materials/AllDay_Mountain07_Mat.mat",
+      " M Assets/DeskRes/ScenesRes/RainyDay/Materials/RainyDay_Glass_Mat.mat",
+      " M Assets/DrivingModeScene/MainCar/Textures/Decal_Wade.mp4.meta",
+      " M Assets/DrivingModeScene/MainCar/Textures/RT_SplashFront.renderTexture",
+      " M Assets/DrivingModeScene/MainCar/Textures/RT_SplashWheel.renderTexture",
+      " M Assets/DrivingModeScene/MainCar/Textures/Splash_Front.mp4.meta",
+      " M Assets/DrivingModeScene/MainCar/Textures/Splash_Front2.mp4.meta",
+      " M Assets/DrivingModeScene/MainCar/Textures/Splash_Wheel.mp4.meta",
+      " M Assets/DrivingModeScene/Public/Textures/RT_Effect.renderTexture",
+      " M Assets/DrivingModeScene/Scripts/Scan/DriveModeMainControllerBinder.cs",
+      " M Assets/Environment/Materials/M_Water_Advanced.mat",
+      " M Assets/Environment/Textures/Eco/Eco_light.mp4.meta",
+      " M Assets/Environment/Textures/Mud/ND_liziyanwu.mp4.meta",
+      " M Assets/Environment/Textures/Normal/Normal_light.mp4.meta",
+      " M Assets/Environment/Textures/Rock/YS_liziyanwu.mp4.meta",
+      " M Assets/Environment/Textures/Sand/SD_liziyanwu.mp4.meta",
+      " M Assets/Environment/Textures/Snow/XD_liziyanwu.mp4.meta",
+      " M Assets/Environment/Textures/Sport/Sport_light.mp4.meta",
+      " M Assets/Environment/Textures/Wade/SS_shuitexiao.mp4.meta",
+      " M Assets/Res/Fish/Materials/FishOasisWater_Mat.mat",
+      " M Assets/Res/test/CJKJ.asset",
+      " M FR2.csproj",
+      " M Packages/packages-lock.json",
+      " M ProjectSettings/ProjectSettings.asset",
+      "?? .vsconfig",
+      "?? Assets/DrivingModeScene/Public/Shaders/ASE_ScanTransitionFullscreen.shader",
+      "?? Assets/DrivingModeScene/Public/Shaders/ASE_ScanTransitionFullscreen.shader.meta",
+      "?? Assets/DrivingModeScene/Public/Shaders/CF_ScanPickChannel.hlsl",
+      "?? Assets/DrivingModeScene/Public/Shaders/CF_ScanPickChannel.hlsl.meta",
+      "?? Assets/DrivingModeScene/Public/Shaders/CF_ScanPolarRingUV.hlsl",
+      "?? Assets/DrivingModeScene/Public/Shaders/CF_ScanPolarRingUV.hlsl.meta",
+      "?? Assets/DrivingModeScene/Public/Shaders/CF_ScanReconstructWorldPos.hlsl",
+      "?? Assets/DrivingModeScene/Public/Shaders/CF_ScanReconstructWorldPos.hlsl.meta",
+      "?? Assets/DrivingModeScene/Public/Shaders/CF_ScanSimplexNoise2D.hlsl",
+      "?? Assets/DrivingModeScene/Public/Shaders/CF_ScanSimplexNoise2D.hlsl.meta",
+      "?? ProjectSettings/AutoStreamingSettings.asset",
+      "?? ProjectSettings/TextureManagerSettings.asset",
+      "?? ProjectSettings/ThreadInfoSettings.asset"
+    ],
+    "head": "661d149c140ff372e8564c16958fecd19a8155d0",
+    "porcelain_sha1": "bb3f747201c3d0d7c036c95fa3d3f692d0d6888a"
+  },
+  "steps": {
+    "T1_add_project": {
+      "ok": true,
+      "elapsed": 0.02,
+      "project_id": 2,
+      "name": "DFHMI03",
+      "project_type": "unknown"
+    },
+    "T2_scan": {
+      "ok": true,
+      "elapsed": 0.19,
+      "status": "truncated",
+      "files_scanned": 431,
+      "total_bytes": 210247067,
+      "truncated": true,
+      "budget_hit": null,
+      "error_message": "scan truncated by bytes budget"
+    },
+    "T3_stack": {
+      "ok": true,
+      "elapsed": 0.06,
+      "stacks": [
+        {
+          "kind": "unity",
+          "name": "Unity",
+          "language": "C#",
+          "framework": "Unity",
+          "version": "2022.3.55f1c1",
+          "package_manager": "unity-package-manager",
+          "confidence": 1.0,
+          "evidence": [
+            "Assets",
+            "Packages/manifest.json",
+            "ProjectSettings",
+            "ProjectSettings/ProjectVersion.txt"
+          ]
+        }
+      ],
+      "errors": []
+    },
+    "T4_git": {
+      "ok": true,
+      "elapsed": 0.7,
+      "is_repo": true,
+      "branch": "dev",
+      "commit_hash": "661d149c140ff372e8564c16958fecd19a8155d0",
+      "is_dirty": true,
+      "modified": 25,
+      "added": 0,
+      "deleted": 0,
+      "untracked": 14,
+      "ahead": 0,
+      "behind": 2,
+      "upstream": "origin/dev",
+      "remote_url_present": true,
+      "snapshot_saved": true,
+      "errors": []
+    },
+    "T5_context": {
+      "ok": true,
+      "elapsed": 0.02,
+      "completeness": "partial",
+      "sources": {
+        "project": "read",
+        "profile": "read",
+        "knowledge": "absent",
+        "git": "read",
+        "structure": "read",
+        "stack": "read"
+      },
+      "missing_sources": [
+        "knowledge"
+      ],
+      "warnings": [
+        "read: knowledge is not stored"
+      ],
+      "knowledge_completeness": "complete",
+      "context_chars": 12399,
+      "schema_version": "1.0"
+    },
+    "T6_understanding": {
+      "ok": true,
+      "elapsed": 14.64,
+      "sections": {
+        "overview": true,
+        "technical_stack_analysis": 6,
+        "architecture": 6,
+        "core_modules": 5,
+        "dependencies": 4,
+        "project_status": 5,
+        "risks": 5,
+        "recommendations": 5
+      },
+      "model_info": {
+        "model": "deepseek-flash",
+        "provider": "deepseek",
+        "transport": "http",
+        "prompt_version": "1.1",
+        "prompt_chars": 16895,
+        "context_chars": 12399,
+        "prompt_tokens": 5698,
+        "completion_tokens": 2744,
+        "options": {
+          "model": null,
+          "budget": null,
+          "max_tokens": 8000,
+          "temperature": 0.2,
+          "request_options": {
+            "thinking": {
+              "type": "disabled"
+            }
+          }
+        }
+      },
+      "context_completeness": "partial",
+      "knowledge_completeness": "complete",
+      "context_warnings": [
+        "read: knowledge is not stored"
+      ],
+      "result_json": "{\"schema_version\": \"1.0\", \"project_id\": 2, \"project_name\": \"DFHMI03\", \"overview\": \"DFHMI03 is a Unity 2022.3.55f1c1 project (C#, URP, Unity Package Manager) whose scanned assets indicate a 3D interactive/visualization application: scenes such as DesktopCombine and DrivingModeScene, air-flow and fragrance particle effects (AIRIn/AIROut), collected environment assets (buildings, mountains, sky, 黄鹤楼), and a fish.playable timeline. The project's stated purpose, problem and core goal are not documented in the available context (no README content, no knowledge notes, project description is null), so they cannot be determined.\", \"architecture\": [{\"text\": \"The project follows a standard Unity layout: Assets, Packages, ProjectSettings, UserSettings at root, with a DFHMI03.sln solution and generated .csproj files.\", \"evidence\": \"inferred\", \"basis\": [\"ROOT dirs: Assets, Packages, ProjectSettings, UserSettings\", \"DFHMI03.sln\", \"Assembly-CSharp.csproj\"]}, {\"text\": \"An effect-oriented module split is visible: Assets/AIRIn (air-inflow effects, materials, shaders, particle prefabs) and Assets/AIROut (air-outflow and fragrance effects, shaders, HLSL).\", \"evidence\": \"inferred\", \"basis\": [\"Assets/AIRIn\", \"Assets/AIROut\"]}, {\"text\": \"A scene/level module exists under Assets/Scenes and Assets/DesktopCombine.unity / DesktopCombineAddScan.unity, with DrivingModeScene as a separate scene directory.\", \"evidence\": \"inferred\", \"basis\": [\"Assets/Scenes\", \"Assets/DesktopCombine.unity\", \"Assets/DesktopCombineAddScan.unity\", \"Assets/DrivingModeScene\"]}, {\"text\": \"A shared environment-asset module exists under Assets/CollectedRes (buildings, mountains, sky, 主树, 抽象建筑, 黄鹤楼, rain/snow FX prefabs).\", \"evidence\": \"inferred\", \"basis\": [\"Assets/CollectedRes\", \"Assets/CollectedRes/Fx_Rain.prefab\", \"Assets/CollectedRes/Fx_Snow.prefab\"]}, {\"text\": \"Editor tooling appears to exist (Assets/Editor, Assets/Plugins, AmplifyShaderEditor.csproj), but its contents cannot be determined from the available context.\", \"evidence\": \"inferred\", \"basis\": [\"Assets/Editor\", \"Assets/Plugins\", \"AmplifyShaderEditor.csproj\"]}, {\"text\": \"The relations between modules (which scripts drive which scenes or effects) cannot be determined from the available context, since only file names and counts are provided, not code or a full directory tree.\", \"evidence\": \"unknown\", \"basis\": []}], \"technical_stack_analysis\": [{\"text\": \"Unity 2022.3.55f1c1 is the engine/framework, with C# as the language and Unity Package Manager as the package manager.\", \"evidence\": \"detected\", \"basis\": [\"Assets\", \"Packages/manifest.json\", \"ProjectSettings\", \"ProjectSettings/ProjectVersion.txt\"]}, {\"text\": \"Detected Unity tooling includes URP (Universal Render Pipeline), Cinemachine, Timeline, TextMesh Pro, uGUI and Physics.\", \"evidence\": \"detected\", \"basis\": [\"Assets\", \"Packages/manifest.json\", \"ProjectSettings\", \"ProjectSettings/ProjectVersion.txt\"]}, {\"text\": \"URP usage is corroborated by UniversalRenderPipelineGlobalSettings.asset and lighting settings files in Assets.\", \"evidence\": \"inferred\", \"basis\": [\"Assets/UniversalRenderPipelineGlobalSettings.asset\", \"Assets/Desker Lighting Settings.lighting\", \"Assets/FishLighting Settings 1.lighting\"]}, {\"text\": \"Shader work is substantial: 11 .shader files, 1 .shadergraph and 1 .hlsl file, plus AmplifyShaderEditor.csproj suggesting Amplify Shader Editor is used.\", \"evidence\": \"inferred\", \"basis\": [\".shader count 11\", \".shadergraph count 1\", \".hlsl count 1\", \"AmplifyShaderEditor.csproj\"]}, {\"text\": \"Only 3 .cs source files were scanned (CatchFish.cs, CustomTimeMultiSlotController.cs, MaterialParameterController.cs), while 5 .csproj files exist; the scanner was truncated (budget_hit: bytes), so the real C# code volume cannot be determined.\", \"evidence\": \"inferred\", \"basis\": [\"extension_counts .cs = 3\", \"extension_counts .csproj = 5\", \"structure.truncated = true\", \"budget_hit = bytes\"]}, {\"text\": \"No package manifest content was captured (manifest_files is empty in the structure summary), so exact package versions and dependencies cannot be listed.\", \"evidence\": \"inferred\", \"basis\": [\"structure.manifest_files = []\"]}], \"core_modules\": [{\"name\": \"AIRIn\", \"roles\": [\"Air-inflow visual effects\", \"Fragrance particle materials and shaders\", \"Effect prefabs and animation controllers\"], \"evidence\": \"inferred\", \"basis\": [\"Assets/AIRIn\", \"Assets/AIRIn/AirInEffectAll.prefab\", \"Assets/AIRIn/S_AirInFragrance.shader\"]}, {\"name\": \"AIROut\", \"roles\": [\"Air-outflow and fragrance effects\", \"Full-mask and galaxy-light shaders\", \"HLSL helper (MeshToCamera.hlsl)\"], \"evidence\": \"inferred\", \"basis\": [\"Assets/AIROut\", \"Assets/AIROut/MeshToCamera.hlsl\", \"Assets/AIROut/S_FullMask.shadergraph\"]}, {\"name\": \"CollectedRes\", \"roles\": [\"Shared environment assets: buildings, mountains, sky, landmark models\", \"Weather FX prefabs (rain, snow)\"], \"evidence\": \"inferred\", \"basis\": [\"Assets/CollectedRes\", \"Assets/CollectedRes/Fx_Rain.prefab\", \"Assets/CollectedRes/Fx_Snow.prefab\"]}, {\"name\": \"Scenes\", \"roles\": [\"Scene definitions including DesktopCombine and DesktopCombineAddScan\"], \"evidence\": \"inferred\", \"basis\": [\"Assets/Scenes\", \"Assets/DesktopCombine.unity\", \"Assets/DesktopCombineAddScan.unity\"]}, {\"name\": \"Script\", \"roles\": [\"C# gameplay/effect scripts (contents not inspected)\"], \"evidence\": \"inferred\", \"basis\": [\"Assets/Script\", \"Assets/CatchFish.cs\", \"Assets/AIRIn/CustomTimeMultiSlotController.cs\", \"Assets/AIRIn/MaterialParameterController.cs\"]}], \"dependencies\": [{\"text\": \"Unity 2022.3.55f1c1 with Unity Package Manager is the detected runtime and dependency manager.\", \"evidence\": \"detected\", \"basis\": [\"ProjectSettings/ProjectVersion.txt\", \"Packages/manifest.json\"]}, {\"text\": \"Detected Unity packages/tools: Cinemachine, Timeline, TextMesh Pro, uGUI, Physics, URP.\", \"evidence\": \"detected\", \"basis\": [\"Packages/manifest.json\", \"ProjectSettings/ProjectVersion.txt\"]}, {\"text\": \"Amplify Shader Editor is likely a dependency, indicated by AmplifyShaderEditor.csproj and the presence of .shadergraph/.shader assets.\", \"evidence\": \"inferred\", \"basis\": [\"AmplifyShaderEditor.csproj\", \".shadergraph count 1\", \".shader count 11\"]}, {\"text\": \"Exact package versions and transitive dependencies are unknown because the manifest content was not captured.\", \"evidence\": \"unknown\", \"basis\": []}], \"project_status\": [{\"text\": \"Git repository is present on branch dev, tracking origin/dev on codeup.aliyun.com.\", \"evidence\": \"inferred\", \"basis\": [\"git.branch = dev\", \"git.upstream = origin/dev\", \"git.remote_host = codeup.aliyun.com\"]}, {\"text\": \"Latest commit is 661d149c140ff372e8564c16958fecd19a8155d0, captured 2026-11-10T10:43:28.\", \"evidence\": \"inferred\", \"basis\": [\"git.commit_hash\", \"git.captured_at\"]}, {\"text\": \"Working tree is dirty: 25 modified files, 14 untracked files, 0 added, 0 deleted.\", \"evidence\": \"inferred\", \"basis\": [\"git.is_dirty = true\", \"git.modified = 25\", \"git.untracked = 14\"]}, {\"text\": \"Branch is 2 commits behind upstream and 0 ahead; not detached.\", \"evidence\": \"inferred\", \"basis\": [\"git.behind = 2\", \"git.ahead = 0\", \"git.is_detached = false\"]}, {\"text\": \"This is version-control state only and does not indicate development progress, quality or completion.\", \"evidence\": \"inferred\", \"basis\": [\"git snapshot semantics\"]}], \"risks\": [{\"text\": \"The working tree has 25 modified and 14 untracked files, so uncommitted work could be lost or conflict with the 2 upstream commits.\", \"evidence\": \"inferred\", \"basis\": [\"git.modified = 25\", \"git.untracked = 14\", \"git.behind = 2\"]}, {\"text\": \"The scanner was truncated (budget_hit: bytes, truncated: true), so the structure summary under-represents the project and any analysis based on it may be incomplete.\", \"evidence\": \"inferred\", \"basis\": [\"structure.truncated = true\", \"structure.budget_hit = bytes\"]}, {\"text\": \"No knowledge notes and no README content are available, so project intent, conventions and known issues are undocumented in the context.\", \"evidence\": \"inferred\", \"basis\": [\"knowledge = []\", \"context_status.missing_sources = [knowledge]\", \"README.md size 11 bytes\"]}, {\"text\": \"Large binary assets dominate the repository (about 80 MB of .png, 93 MB of .unity, 7.8 MB .psd, 15 MB .db), which can bloat Git history and slow clones.\", \"evidence\": \"inferred\", \"basis\": [\"extension_bytes .png = 80324319\", \"extension_bytes .unity = 93033770\", \"extension_bytes .psd = 7816153\", \"extension_bytes .db = 15360000\"]}, {\"text\": \"Only 3 .cs files were scanned against 5 .csproj files, suggesting either heavy truncation or that most code lives outside the scanned set; code coverage of this analysis is therefore uncertain.\", \"evidence\": \"inferred\", \"basis\": [\"extension_counts .cs = 3\", \"extension_counts .csproj = 5\", \"structure.truncated = true\"]}], \"recommendations\": [{\"text\": \"Commit or stash the 25 modified and 14 untracked files, then pull the 2 upstream commits on dev to reconcile local work with origin/dev.\", \"evidence\": \"inferred\", \"basis\": [\"git.modified = 25\", \"git.untracked = 14\", \"git.behind = 2\"]}, {\"text\": \"Add a substantive README.md describing the project's purpose, scenes and how to run it, since the current README is 11 bytes and no knowledge notes exist.\", \"evidence\": \"inferred\", \"basis\": [\"README.md size 11 bytes\", \"knowledge = []\"]}, {\"text\": \"Adopt Git LFS for large binary assets (.png, .psd, .fbx, .unity, .db) to keep the repository manageable.\", \"evidence\": \"inferred\", \"basis\": [\"extension_bytes .png = 80324319\", \"extension_bytes .unity = 93033770\", \"extension_bytes .psd = 7816153\", \"extension_bytes .db = 15360000\"]}, {\"text\": \"Re-run the scanner with a higher byte budget so the full directory tree and manifest contents are captured, enabling accurate dependency and module analysis.\", \"evidence\": \"inferred\", \"basis\": [\"structure.truncated = true\", \"structure.budget_hit = bytes\", \"structure.manifest_files = []\"]}, {\"text\": \"Record project knowledge notes (architecture, conventions, known issues) so future analyses are grounded in user-provided facts rather than inference.\", \"evidence\": \"inferred\", \"basis\": [\"knowledge = []\", \"context_status.missing_sources = [knowledge]\"]}], \"context_completeness\": \"partial\", \"knowledge_completeness\": \"complete\", \"context_warnings\": [\"read: knowledge is not stored\"], \"model_info\": {\"model\": \"deepseek-flash\", \"provider\": \"deepseek\", \"transport\": \"http\", \"prompt_version\": \"1.1\", \"prompt_chars\": 16895, \"context_chars\": 12399, \"prompt_tokens\": 5698, \"completion_tokens\": 2744, \"options\": {\"model\": null, \"budget\": null, \"max_tokens\": 8000, \"temperature\": 0.2, \"request_options\": {\"thinking\": {\"type\": \"disabled\"}}}}, \"generated_at\": \"2026-11-10T10:43:28.458498\"}",
+      "raw_chars": 10151,
+      "raw_sha1": "13af52951d4ba2d12cfb7e8bbadfc94949d28e1f",
+      "prompt_chars": 16895,
+      "provider_result": {
+        "success": true,
+        "provider": "deepseek",
+        "model": "deepseek-flash",
+        "usage": {
+          "prompt_tokens": 5698,
+          "completion_tokens": 2744,
+          "total_tokens": 8442,
+          "prompt_tokens_details": {
+            "cached_tokens": 384
+          },
+          "prompt_cache_hit_tokens": 384,
+          "prompt_cache_miss_tokens": 5314
+        },
+        "elapsed": 13.844000000040978,
+        "error": null,
+        "http_status": 200,
+        "finish_reason": "stop",
+        "transport": "http"
+      }
+    }
+  },
+  "log_check": {
+    "log_files": [
+      "C:\\Users\\yekai.liu\\AppData\\Local\\Temp\\aidh_retest_184112\\logs\\retest.log"
+    ],
+    "log_chars": 376,
+    "forbidden_fragments_tested": [
+      "len=35",
+      "Bearer",
+      "Authorization",
+      "authorization",
+      "api_key=",
+      "sk-"
+    ],
+    "leaks": []
+  },
+  "finished_at": "2026-11-10T18:43:43.132487",
+  "production_db_after": {
+    "size": 45056,
+    "mtime": "2026-11-09T18:26:27.499313",
+    "sha1": "79e77cb17af06e9b3cc999c1431e8763161a4ea9"
+  },
+  "unity_git_after": {
+    "porcelain": [
+      " M Assets/DeskRes/ScenesRes/Common/Materials/AllDay_Mountain05_Mat.mat",
+      " M Assets/DeskRes/ScenesRes/Common/Materials/AllDay_Mountain07_Mat.mat",
+      " M Assets/DeskRes/ScenesRes/RainyDay/Materials/RainyDay_Glass_Mat.mat",
+      " M Assets/DrivingModeScene/MainCar/Textures/Decal_Wade.mp4.meta",
+      " M Assets/DrivingModeScene/MainCar/Textures/RT_SplashFront.renderTexture",
+      " M Assets/DrivingModeScene/MainCar/Textures/RT_SplashWheel.renderTexture",
+      " M Assets/DrivingModeScene/MainCar/Textures/Splash_Front.mp4.meta",
+      " M Assets/DrivingModeScene/MainCar/Textures/Splash_Front2.mp4.meta",
+      " M Assets/DrivingModeScene/MainCar/Textures/Splash_Wheel.mp4.meta",
+      " M Assets/DrivingModeScene/Public/Textures/RT_Effect.renderTexture",
+      " M Assets/DrivingModeScene/Scripts/Scan/DriveModeMainControllerBinder.cs",
+      " M Assets/Environment/Materials/M_Water_Advanced.mat",
+      " M Assets/Environment/Textures/Eco/Eco_light.mp4.meta",
+      " M Assets/Environment/Textures/Mud/ND_liziyanwu.mp4.meta",
+      " M Assets/Environment/Textures/Normal/Normal_light.mp4.meta",
+      " M Assets/Environment/Textures/Rock/YS_liziyanwu.mp4.meta",
+      " M Assets/Environment/Textures/Sand/SD_liziyanwu.mp4.meta",
+      " M Assets/Environment/Textures/Snow/XD_liziyanwu.mp4.meta",
+      " M Assets/Environment/Textures/Sport/Sport_light.mp4.meta",
+      " M Assets/Environment/Textures/Wade/SS_shuitexiao.mp4.meta",
+      " M Assets/Res/Fish/Materials/FishOasisWater_Mat.mat",
+      " M Assets/Res/test/CJKJ.asset",
+      " M FR2.csproj",
+      " M Packages/packages-lock.json",
+      " M ProjectSettings/ProjectSettings.asset",
+      "?? .vsconfig",
+      "?? Assets/DrivingModeScene/Public/Shaders/ASE_ScanTransitionFullscreen.shader",
+      "?? Assets/DrivingModeScene/Public/Shaders/ASE_ScanTransitionFullscreen.shader.meta",
+      "?? Assets/DrivingModeScene/Public/Shaders/CF_ScanPickChannel.hlsl",
+      "?? Assets/DrivingModeScene/Public/Shaders/CF_ScanPickChannel.hlsl.meta",
+      "?? Assets/DrivingModeScene/Public/Shaders/CF_ScanPolarRingUV.hlsl",
+      "?? Assets/DrivingModeScene/Public/Shaders/CF_ScanPolarRingUV.hlsl.meta",
+      "?? Assets/DrivingModeScene/Public/Shaders/CF_ScanReconstructWorldPos.hlsl",
+      "?? Assets/DrivingModeScene/Public/Shaders/CF_ScanReconstructWorldPos.hlsl.meta",
+      "?? Assets/DrivingModeScene/Public/Shaders/CF_ScanSimplexNoise2D.hlsl",
+      "?? Assets/DrivingModeScene/Public/Shaders/CF_ScanSimplexNoise2D.hlsl.meta",
+      "?? ProjectSettings/AutoStreamingSettings.asset",
+      "?? ProjectSettings/TextureManagerSettings.asset",
+      "?? ProjectSettings/ThreadInfoSettings.asset"
+    ],
+    "head": "661d149c140ff372e8564c16958fecd19a8155d0",
+    "porcelain_sha1": "bb3f747201c3d0d7c036c95fa3d3f692d0d6888a"
+  },
+  "production_db_unchanged": true,
+  "unity_git_unchanged": true
+}

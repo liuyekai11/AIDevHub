@@ -20,7 +20,11 @@ import json
 from typing import Any, Dict, List
 
 #: Bumped whenever the instruction text or JSON contract changes.
-PROMPT_VERSION = "1.0"
+#: 1.1: the output contract now says "exactly one JSON object" and that the
+#: overview is a plain string, not an evidence item.
+#: 1.2: recommendations about a dirty or behind Git tree must not advise a
+#: blanket commit, stash, reset or delete — review first, the user decides.
+PROMPT_VERSION = "1.2"
 
 #: Output sections the model must return, in order. The service requires the
 #: first four; the rest may be omitted (they default to empty lists).
@@ -77,7 +81,12 @@ Git snapshot is absent or incomplete, say so.
 Give the basis for each ("basis": [facts]). Do not invent risks to fill \
 the list; an empty list is acceptable.
 8. recommendations: concrete improvements, each with its basis. Do not \
-present speculative conclusions as facts.
+present speculative conclusions as facts. When the Git snapshot shows \
+uncommitted changes or a branch behind its upstream, do not recommend \
+committing, stashing, resetting or deleting files as one blanket action. \
+Recommend first reviewing the diff and the untracked files, identifying \
+which untracked files matter, and confirming a backup and the conflict \
+risk; the final action is the user's decision.
 
 EVIDENCE RULES
 - "detected": a fact written by the scanner, stack detector or Git \
@@ -95,8 +104,8 @@ The context carries "context_status": {"completeness": ..., \
 source as if it had been inspected.
 
 OUTPUT
-Return ONLY one JSON object, no prose and no markdown fence, with exactly \
-these keys:
+Return EXACTLY ONE top-level JSON object, with no prose and no markdown \
+fence, containing exactly these eight keys:
 {"overview": string,
  "technical_stack_analysis": [item],
  "architecture": [item],
@@ -107,6 +116,18 @@ these keys:
  "risks": [item],
  "recommendations": [item]}
 "item" is {"text": string, "evidence": one of %s, "basis": [string]}.
+
+OUTPUT RULES
+- "overview" is ONE plain string, a single sentence or short paragraph. It \
+is NOT an item: never write it as an object and never attach "evidence" or \
+"basis" to it.
+- Every key in the shape above must be present in that one object. Use [] \
+for a list section you have nothing for; "risks" may be [].
+- Do not output a second JSON object. Do not output the overview as its \
+own object followed by the other sections in another object, and do not add \
+any other JSON value or object after the closing brace.
+- Wrong: {"overview": "..."} then {"technical_stack_analysis": [...], ...}
+- Right: one object holding "overview" and all list sections together.
 Write in the same language as the user's knowledge notes when they exist, \
 otherwise in concise English.
 """ % (json.dumps(list(EVIDENCE_LEVELS)),)

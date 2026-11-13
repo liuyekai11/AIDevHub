@@ -801,6 +801,236 @@ def test_invalid_budget_is_rejected():
         ContextBudget(max_chars=100, hard_max_chars=50)
 
 
+
+# ----------------------------------------------------------------------
+# 5b. Scan coverage handed to the model (Task D)
+#
+# The prompt embeds ``context.to_json()`` verbatim, so what the structure
+# section carries is exactly what the model reads. These tests pin the
+# fields down in that text, and pin down the trim order: coverage goes
+# before the manifest paths and the stack labels, and ``key_files`` goes
+# first among the structure detail.
+# ----------------------------------------------------------------------
+_COVERAGE_SUMMARY = {
+    "truncated": True,
+    "budget_hit": "bytes",
+    "code_first": True,
+    "category_counts": {"code": 900, "asset": 40, "other": 10},
+    "key_files": {
+        "assets/scripts/vehiclecontroller.cs": {"size": 2048,
+                                                "mtime": 1700000000.0},
+        "assets/scripts/hmiwindow.cs": {"size": 1024,
+                                        "mtime": 1700000001.5},
+        "packages/manifest.json": {"size": 320, "mtime": 1699999999.0},
+    },
+}
+
+
+def _coverage_context(**budget):
+    builder = ContextBuilder(budget=ContextBudget(**budget)) if budget \
+        else ContextBuilder()
+    return builder.build(_project(),
+                         _profile(structure_summary=_summary(
+                             **_COVERAGE_SUMMARY)),
+                         _knowledge(), _snapshot())
+
+
+def _coverage_build(max_chars):
+    return ContextBuilder(budget=ContextBudget(max_chars=max_chars)).build(
+        _project(), _profile(structure_summary=_summary(**_COVERAGE_SUMMARY)),
+        _knowledge(), _snapshot())
+
+
+def _section_dict(context):
+    return json.loads(context.to_json())["structure"]
+
+
+def test_scan_coverage_reaches_the_model_prompt():
+    context = _coverage_context()
+
+    # What the prompt embeds is ``to_json()``; the model sees these fields.
+    prompt_text = context.to_json()
+    section = json.loads(prompt_text)["structure"]
+
+    assert section["truncated"] is True
+    assert section["budget_hit"] == "bytes"
+    assert section["code_first"] is True
+    assert section["category_coverage"] == {"code": 900, "asset": 40,
+                                            "other": 10}
+    assert section["key_files"] == {
+        "assets/scripts/vehiclecontroller.cs": {"size": 2048,
+                                                "mtime": 1700000000.0},
+        "assets/scripts/hmiwindow.cs": {"size": 1024,
+                                        "mtime": 1700000001.5},
+        "packages/manifest.json": {"size": 320, "mtime": 1699999999.0},
+    }
+    for field in ("key_files", "category_coverage", "code_first",
+                  "truncated", "budget_hit"):
+        assert f'"{field}"' in prompt_text
+
+
+def test_category_coverage_lists_code_first():
+    # ``to_json`` sorts keys, so the mapping order is checked on the object
+    # itself; its content is what reaches the prompt.
+    context = _coverage_context()
+
+    assert list(context.structure.category_coverage)[0] == "code"
+
+
+def test_key_files_are_bounded_and_sorted_by_path():
+    key_files = {f"assets/{index:02d}.asset": {"size": index}
+                 for index in range(60, 0, -1)}
+    context = ContextBuilder().build(
+        _project(), _profile(structure_summary=_summary(
+            key_files=key_files)), _knowledge(), _snapshot())
+
+    built = context.structure.key_files
+    assert len(built) == 40
+    assert list(built) == sorted(built)
+    assert list(built)[0] == "assets/01.asset"
+
+
+def test_key_files_without_a_well_formed_info_map_are_ignored():
+    # A non-string path never reaches the section (its sort would raise).
+    context = ContextBuilder().build(
+        _project(), _profile(structure_summary=_summary(
+            key_files={"a.cs": "not a mapping", "b.cs": {"size": 3},
+                       "c.cs": {"size": True, "mtime": "x"}})),
+        _knowledge(), _snapshot())
+
+    assert context.structure.key_files == {"b.cs": {"size": 3}}
+
+
+def test_scan_without_coverage_fields_reports_none_not_false():
+    context = _full_context()
+
+    assert context.structure.code_first is None
+    assert context.structure.category_coverage == {"code": 10, "docs": 2}
+    assert context.structure.key_files == {}
+    assert context.structure.truncated is False
+
+
+def test_missing_scan_summary_carries_no_coverage():
+    context = ContextBuilder().build(_project(), knowledge=_knowledge())
+
+    assert context.structure.available is False
+    assert context.structure.category_coverage == {}
+    assert context.structure.code_first is None
+    assert context.structure.key_files == {}
+
+
+def test_trimming_drops_key_files_before_coverage_and_completeness():
+    # A target below the untrimmed size but above what the protected core
+    # needs forces the structure compaction, the step that removes keys.
+    target = _coverage_context().size() - 400
+    trimmed = _coverage_build(target)
+
+    assert "structure:structure section (totals kept in profile summary)" in \
+        trimmed.metadata.budget["trimmed"]
+    section = _section_dict(trimmed)
+    assert section["key_files"] == {}
+    # The model can still tell the scan was incomplete, and which parts of
+    # it the scan reached.
+    assert section["truncated"] is True
+    assert section["budget_hit"] == "bytes"
+    assert section["code_first"] is True
+    assert section["category_coverage"] == {"code": 900, "asset": 40,
+                                            "other": 10}
+    # An empty map after a real trim is not "no key files".
+    assert section["key_files_omitted"] is True
+
+
+def test_key_files_omitted_is_false_when_keys_were_kept():
+    context = _coverage_context()
+
+    assert context.structure.key_files_omitted is False
+    assert context.structure.key_files
+
+
+def test_key_files_omitted_is_false_when_the_scan_had_no_keys():
+    # The trim runs (the scan summary is wide) but there is nothing to drop,
+    # so an empty map keeps its plain meaning: the scan collected no keys.
+    summary = _summary(**{key: value for key, value in
+                          _COVERAGE_SUMMARY.items() if key != "key_files"})
+    context = ContextBuilder(budget=ContextBudget(max_chars=2_900)).build(
+        _project(), _profile(structure_summary=summary), _knowledge(),
+        _snapshot())
+
+    assert "structure:structure section (totals kept in profile summary)" in \
+        context.metadata.budget["trimmed"]
+    assert context.structure.key_files == {}
+    assert context.structure.key_files_omitted is False
+
+
+def test_key_files_omitted_survives_the_json_round_trip():
+    trimmed = _coverage_build(_coverage_context().size() - 400)
+
+    restored = ProjectContext.from_json(trimmed.to_json())
+
+    assert restored.structure.key_files_omitted is True
+    assert restored.to_json() == trimmed.to_json()
+
+
+def test_repeated_compaction_keeps_the_omitted_flag():
+    # ``context.size()`` invokes ``_apply_budget`` twice. If the second pass
+    # reset the flag (the keys are already gone by then), the context would
+    # end up saying "the scan had no key files". It must stay True.
+    trimmed = _coverage_build(_coverage_context().size() - 400)
+    assert trimmed.structure.key_files == {}
+    assert trimmed.structure.key_files_omitted is True
+    trimmed.size()
+    assert trimmed.structure.key_files_omitted is True
+
+
+def test_key_files_omitted_defaults_to_false_on_input():
+    context = ContextBuilder().build(_project(), _profile(), _knowledge(),
+                                     _snapshot())
+
+    assert context.structure.key_files_omitted is False
+    assert context.structure.key_files == {}
+
+
+def test_new_scan_fields_never_displace_manifests_or_stack_labels():
+    untouched = _full_context()
+    target = _coverage_context().size() - 400
+    trimmed = _coverage_build(target)
+    plain = ContextBuilder(budget=ContextBudget(max_chars=target)).build(
+        _project(), _profile(), _knowledge(), _snapshot())
+
+    # Manifest paths and stack labels survive exactly as they would have
+    # without the new fields: nothing new was trimmed to make room for them.
+    assert tuple(trimmed.structure.manifest_files) == ("requirements.txt",)
+    assert trimmed.technical_stack[0].tools == ("pip",)
+    assert "requirements.txt" in trimmed.to_json()
+    assert '"pip"' in trimmed.to_json()
+    assert [stack.tools for stack in trimmed.technical_stack] == \
+        [stack.tools for stack in plain.technical_stack]
+    # Same content as the run without the new fields: the compaction order
+    # put manifests after the new fields, never in front of them.
+    assert tuple(trimmed.structure.manifest_files) == \
+        tuple(plain.structure.manifest_files)
+    assert tuple(untouched.structure.manifest_files) == ("requirements.txt",)
+
+
+def test_compact_structure_keeps_the_fields_that_describe_coverage():
+    from app.projects.context_builder import _compact_structure
+    from app.projects.project_context import StructureSection
+
+    section = StructureSection(
+        available=True, files_scanned=963, total_bytes=274_286_875,
+        directories_scanned=4, truncated=True, budget_hit="bytes",
+        key_files={"a.cs": {"size": 1}}, category_coverage={"code": 867},
+        code_first=True)
+
+    compact = _compact_structure(section)
+
+    assert compact["key_files"] == {}
+    assert compact["category_coverage"] == {"code": 867}
+    assert compact["code_first"] is True
+    assert compact["truncated"] is True
+    assert compact["budget_hit"] == "bytes"
+
+
 # ----------------------------------------------------------------------
 # 6. Architecture boundaries
 # ----------------------------------------------------------------------

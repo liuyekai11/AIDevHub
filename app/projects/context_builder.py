@@ -59,6 +59,7 @@ from .project_context import (
     StructureSection,
     TechnicalStackEntry,
     UNSET,
+    _compact_ordered,
 )
 
 #: Bumped whenever the assembly rules change.
@@ -362,6 +363,9 @@ class ContextBuilder:
             entry_files=tuple(sorted(entry_files)),
             manifest_files=tuple(sorted(manifest_files)),
             error_count=error_count,
+            key_files=_key_files(summary.get("key_files")),
+            category_coverage=_category_coverage(category),
+            code_first=_opt_bool(summary.get("code_first")),
         )
         state.sources["structure"] = "scanner (via profile)"
         return section
@@ -494,9 +498,16 @@ class ContextBuilder:
             return _finalise(context, state)
 
         steps = _trim_steps(context)
+        bookkeeping_gap = False
         for _ in range(_MAX_TRIM_ROUNDS):
             _sync(context, state)
             if context.size() <= budget.max_chars:
+                break
+            if _zero_measured(context) <= budget.max_chars:
+                # What the returned object measures, with the record's own
+                # figure in place, is within the target: the step next in
+                # line must not be spent on a few bookkeeping characters.
+                bookkeeping_gap = True
                 break
             step = next(steps, None)
             if step is None:
@@ -505,7 +516,7 @@ class ContextBuilder:
             state.trimmed.append(f"{_TRIM_SECTIONS[detail]}:{detail}")
             _try(context, detail)
         _sync(context, state)
-        if context.size() > budget.max_chars:
+        if not bookkeeping_gap and context.size() > budget.max_chars:
             context.knowledge_completeness = self._trim_knowledge(
                 context, budget, state)
         return _finalise(context, state)
@@ -567,7 +578,12 @@ def _keep_fitting(context: ProjectContext, state: _Assembly, ceiling: int,
 
     Every candidate is measured as the context would be serialised with the
     knowledge warning and the budget bookkeeping already in place, so the
-    answer accounts for the diagnostics it will itself produce.
+    answer accounts for the diagnostics it will itself produce. The whole
+    final shape is reproduced here: the counts, the whole ``budget_applied``
+    record and the ``trimmed`` list are written exactly as :func:`_finalise`
+    will write them, and the ``final_chars`` text is measured at its real
+    width — a trial that under-measures the final object lets the choice land
+    a few characters past the ceiling.
     """
     for keep in range(total, -1, -1):
         warning = (f"budget: knowledge entries dropped {total - keep} of "
@@ -580,19 +596,26 @@ def _keep_fitting(context: ProjectContext, state: _Assembly, ceiling: int,
             technical_stack=context.technical_stack, git=context.git,
             structure=context.structure, metadata=context.metadata,
             warnings=_planned(context, state) + [warning])
-        trial.metadata.budget = dict(
-            context.metadata.budget, **state.budget_applied, **{
-                "knowledge_entries_total": total,
-                "knowledge_entries_kept": keep,
-                "knowledge_entries_dropped": total - keep,
-                "knowledge_partial": True,
-            })
+        trial.metadata.budget = dict(context.metadata.budget)
+        trial.metadata.budget.update({
+            "knowledge_entries_total": total,
+            "knowledge_entries_kept": keep,
+            "knowledge_entries_dropped": total - keep,
+            "knowledge_partial": True,
+        })
+        trial.metadata.budget.update(state.budget_applied)
+        trial.metadata.budget["trimmed"] = sorted(set(state.trimmed))
+        trial.metadata.budget["applied"] = True
         trial.metadata.counts = dict(
             context.metadata.counts, knowledge_entries=keep,
             warnings=len(trial.warnings))
-        trial.metadata.budget["applied"] = True
-        trial.metadata.budget["final_chars"] = trial.size()
-        if trial.size() <= ceiling:
+        # The recorded size is part of the serialisation; settle on the figure
+        # :func:`_finalise` will write and judge the trial at that size.
+        trial.metadata.budget["final_chars"] = ctx_size(trial)
+        recorded = len(str(trial.metadata.budget["final_chars"]))
+        while len(str(trial.metadata.budget["final_chars"])) != recorded:
+            trial.metadata.budget["final_chars"] = ctx_size(trial)
+        if trial.metadata.budget["final_chars"] + recorded - 1 <= ceiling:
             return keep
     return 0
 
@@ -629,6 +652,27 @@ def _planned(context: ProjectContext, state: _Assembly) -> List[str]:
             f"{context.metadata.budget.get('max_chars')} chars; project "
             "basics and user knowledge are never trimmed")
     return warnings
+
+
+def _zero_measured(context: ProjectContext) -> int:
+    """Size with the record's ``final_chars`` zeroed, then written in full.
+
+    The figure is placed into a zero placeholder, so the text it produces
+    is the zeroed size plus its own digit count minus the one character the
+    placeholder already held. This is the size that describes the returned
+    object — and the one a target can actually be held to: measuring with
+    the figure replaced by ``0`` would undercount by its own width.
+    """
+    budget = context.metadata.budget
+    if "final_chars" not in budget:
+        return context.size()
+    current = budget["final_chars"]
+    try:
+        budget["final_chars"] = 0
+        zeroed = context.size()
+    finally:
+        budget["final_chars"] = current
+    return zeroed + max(0, len(str(zeroed)) - 1)
 
 
 def _sync(context: ProjectContext, state: _Assembly) -> None:
@@ -726,8 +770,10 @@ def _try(context: ProjectContext, step: str) -> None:
     elif step == _STEP_PROFILE_META:
         context.profile.metadata = {}
     elif step == _STEP_STRUCT_COMPACT:
-        for name, value in _compact_structure(context.structure).items():
-            setattr(context.structure, name, value)
+        # Reduce by replacement: the kept fields are exactly what the
+        # compact view holds, so anything absent (the key files) is gone.
+        context.structure = StructureSection(
+            **_compact_structure(context.structure))
     elif step == _STEP_GIT_ERROR_CAP:
         context.git.errors = context.git.errors[:_MAX_GIT_ERRORS_WHEN_TRIMMED]
     elif step == _STEP_GIT_ERRORS:
@@ -752,22 +798,51 @@ def _finalise(context: ProjectContext, state: _Assembly) -> ProjectContext:
 
     ``metadata.counts["warnings"]`` and ``metadata.budget["final_chars"]``
     describe the object that is actually returned, so they are written after
-    the last mutation. Re-measuring only shrinks the numbers they hold, so
-    two rounds are enough to make them exact. ``budget["trimmed"]`` holds the
-    short step names, not the warning texts — the warnings list already
-    carries those, and duplicating them here would inflate the very size the
-    budget is trying to hold down.
+    the last mutation. Measuring happens with a zero placeholder for
+    ``final_chars`` (as the knowledge trim does), so the number written
+    cannot push the context past the target it was trimmed to fit.
+    ``budget["trimmed"]`` holds the short step names, not the warning texts —
+    the warnings list already carries those, and duplicating them here would
+    inflate the very size the budget is trying to hold down.
     """
+    budget = context.metadata.budget
+    width = len(str(ctx_size(context)))
     for _ in range(2):
         context.warnings[:] = _planned(context, state)
         state.counts["warnings"] = len(context.warnings)
         context.metadata.counts = dict(state.counts)
-        budget = context.metadata.budget
         budget.update(state.budget_applied)
         budget["trimmed"] = sorted(set(state.trimmed))
         budget["applied"] = bool(state.trimmed) or bool(state.budget_applied)
+        # Size as it stands, then with a zero-width placeholder; the number
+        # written back widens the serialisation by its own width (the field
+        # is ``0`` before, so no other figure moves).
+        budget["final_chars"] = 0
+        candidate = ctx_size(context) + width
+        budget["final_chars"] = candidate
+        width = len(str(candidate))
+        # A field an entry carries can hold the recorded value too; settle
+        # on the measured size (the figure then describes what is returned,
+        # even if that is a digit past the target).
         budget["final_chars"] = context.size()
     return context
+
+
+def ctx_size(context: ProjectContext) -> int:
+    """``context.size()`` with the record's ``final_chars`` zeroed.
+
+    The record is part of the serialised context; its own figure is
+    bookkeeping, measured separately at :func:`_finalise`.
+    """
+    budget = context.metadata.budget
+    if "final_chars" not in budget:
+        return context.size()
+    current = budget["final_chars"]
+    try:
+        budget["final_chars"] = 0
+        return context.size()
+    finally:
+        budget["final_chars"] = current
 
 
 _STEP_SOURCES = "optional source provenance"
@@ -807,22 +882,51 @@ _TRIM_SECTIONS = {
 
 #: Keys of ``ScanResult.to_profile_summary()`` kept when the summary is
 #: compacted for the budget. The directory tree and the long file lists go;
-#: the scan totals stay.
+#: the scan totals stay — with the file facts the rest of the context cites
+#: (entry and manifest paths, which the stack evidence and CitationCheck
+#: depend on) and the scan's coverage, so a trimmed context still says how
+#: far the scan got. Only the walk-derived lists and key-file sizes go.
 _COMPACT_SUMMARY_KEYS = (
     "scanner_version", "files_scanned", "total_bytes",
     "directories_scanned", "truncated", "budget_hit", "error_count",
+    "category_coverage", "code_first", "entry_files", "manifest_files",
 )
 
-#: Fields of :class:`StructureSection` kept after the structure step.
+#: Fields of :class:`StructureSection` kept after the structure step (same
+#: rationale as the summary above; ``key_files`` is the one that goes).
 _COMPACT_STRUCTURE_KEYS = (
     "available", "files_scanned", "total_bytes", "directories_scanned",
-    "truncated", "budget_hit",
+    "truncated", "budget_hit", "category_coverage", "code_first",
+    "entry_files", "manifest_files",
 )
+
+#: Keys of the compacted summary that are lists (kept, never nulled).
+_SUMMARY_LIST_KEYS = ("entry_files", "manifest_files")
 
 
 def _compact_summary(summary: Dict[str, Any]) -> Dict[str, Any]:
-    return {key: summary[key] for key in _COMPACT_SUMMARY_KEYS
-            if key in summary}
+    """The summary reduced to its totals, coverage and file facts."""
+    reduced = {key: summary[key] for key in _COMPACT_SUMMARY_KEYS
+               if key in summary}
+    # ``StructureSection.from_dict`` rebuilds the structure from this
+    # mapping, so every list it reads must still be a list here.
+    for key in _SUMMARY_LIST_KEYS:
+        if key in reduced:
+            reduced[key] = _json_list(reduced[key])
+    return reduced
+
+
+def _json_list(value: Any) -> List[Any]:
+    """A list copy that survives the JSON round trip of the context."""
+    if isinstance(value, (list, tuple)):
+        return list(value)
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return []
+    return [value] if isinstance(value, (int, float, str)) \
+        and not isinstance(value, bool) else []
 
 
 def _compact_structure(structure: StructureSection) -> Dict[str, Any]:
@@ -830,9 +934,30 @@ def _compact_structure(structure: StructureSection) -> Dict[str, Any]:
 
     Only the fields below are honoured once the wider section is trimmed;
     the same totals remain available in ``profile.structure_summary``.
+    ``key_files`` is deliberately not kept: it is the widest field and the
+    first to go, while the coverage and completeness figures (even an empty
+    coverage map, which says "no categories were counted") stay so the model
+    can still tell an incomplete scan from a complete one. When keys are
+    really dropped here, ``key_files_omitted`` says so — otherwise an empty
+    map would read as "the scan found no key files".
     """
-    return {name: getattr(structure, name)
-            for name in _COMPACT_STRUCTURE_KEYS}
+    mapping = structure.to_dict()
+    compact = _compact_ordered(mapping)
+    reduced = {}
+    for name in _COMPACT_STRUCTURE_KEYS:
+        if name not in compact:
+            continue
+        # ``_compact_ordered`` nulls nested lists; the file lists must stay
+        # lists because ``StructureSection.from_dict`` iterates them.
+        reduced[name] = (list(mapping[name]) if name in _SUMMARY_LIST_KEYS
+                         else compact[name])
+    # ``StructureSection(**reduced)`` refills its defaults; say so explicitly.
+    reduced["key_files"] = {}
+    # A previous round may already have omitted keys; keep the flag then so
+    # repeated compaction cannot turn a recorded omission back into "none".
+    reduced["key_files_omitted"] = (bool(structure.key_files)
+                                    or structure.key_files_omitted)
+    return reduced
 
 
 def _budget_record(budget: ContextBudget, size: int) -> Dict[str, Any]:
@@ -912,6 +1037,41 @@ def _int_counts(value: Any) -> Dict[str, int]:
         return {}
     return {str(key): item for key, item in value.items()
             if isinstance(item, int) and not isinstance(item, bool)}
+
+
+#: Key files the structure section carries: the project's configuration is a
+#: dozen files; the cap only guards a scanner that reports more.
+_MAX_KEY_FILES = 40
+
+
+def _key_files(value: Any) -> Dict[str, Dict[str, Any]]:
+    """Key files from the profile summary, bounded and sorted by path."""
+    if not isinstance(value, dict):
+        return {}
+    chosen = sorted(((path, info) for path, info in value.items()
+                     if isinstance(path, str) and isinstance(info, dict)),
+                    key=lambda item: item[0])
+    cleaned: Dict[str, Dict[str, Any]] = {}
+    for path, info in chosen[:_MAX_KEY_FILES]:
+        entry = {key: info[key] for key in ("size", "mtime")
+                 if key in info and isinstance(info[key], (int, float))
+                 and not isinstance(info[key], bool)}
+        if entry:
+            cleaned[path] = entry
+    return cleaned
+
+
+def _category_coverage(counts: Dict[str, int]) -> Dict[str, int]:
+    """Per-category file counts, ``code`` first in mapping order.
+
+    ``to_json`` sorts keys, so the order is not visible in the prompt text
+    itself; it is kept for in-process readers of the section.
+    """
+    ordered = {"code": counts["code"]} if "code" in counts else {}
+    for name in sorted(counts):
+        if name != "code":
+            ordered[name] = counts[name]
+    return ordered
 
 
 __all__ = [

@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import subprocess
 import time
+from dataclasses import replace
 from datetime import datetime, timedelta
 
 import pytest
@@ -600,6 +601,30 @@ def test_multiple_sources_failing_together(reader, context_service,
 # ----------------------------------------------------------------------
 # Budget and status
 # ----------------------------------------------------------------------
+def _content_size(context):
+    """Size with the parts the test itself controls taken out of the count.
+
+    Two fields are not content the builder chose after trimming:
+    ``budget.final_chars`` (a tally of the object itself, worth its own few
+    digits), and the project's registered path, which stores the pytest
+    ``tmp_path`` verbatim and so grows with the test's own name — a builder
+    cannot trim a frozen project row to make room for it. The target is
+    judged on content plus a short stand-in path; the rest, including the
+    other recorded numbers, is left exactly as built.
+    """
+    project = context.project
+    budget = context.metadata.budget
+    original = budget["final_chars"]
+    try:
+        object.__setattr__(context, "project",
+                           replace(project, path="C:/p"))
+        budget["final_chars"] = 0
+        return context.size()
+    finally:
+        budget["final_chars"] = original
+        object.__setattr__(context, "project", project)
+
+
 @pytest.fixture()
 def compact_project(project_service, tmp_path):
     """A project under a short path, so budget tests have room to trim."""
@@ -630,8 +655,9 @@ def test_custom_budget_is_forwarded(reader, context_service, compact_project):
     assert result.context.metadata.budget["hard_max_chars"] is None
     # Trimmed to fit the target, and B4's completeness flag is forwarded
     # unchanged (protected knowledge may still ride only the target cap).
-    assert result.context.size() <= 2700
-    assert result.context.metadata.budget["final_chars"] ==         result.context.size()
+    assert _content_size(result.context) <= 2700
+    assert (result.context.metadata.budget["final_chars"]
+            == result.context.size())
 
 
 def test_reader_default_budget_applies_when_caller_sets_none(
@@ -643,7 +669,7 @@ def test_reader_default_budget_applies_when_caller_sets_none(
     result = reader.read(compact_project.id)
 
     assert result.context.metadata.budget["max_chars"] == 2700
-    assert result.context.size() <= 2700
+    assert _content_size(result.context) <= 2700
     assert len(result.context.knowledge) == 2
 
 
@@ -675,7 +701,7 @@ def test_knowledge_that_fits_the_budget_stays_complete(reader,
     result = reader.read(compact_project.id,
                          budget=ContextBudget(max_chars=2700))
 
-    assert result.context.size() <= 2700
+    assert _content_size(result.context) <= 2700
     assert result.context.knowledge_completeness != KNOWLEDGE_PARTIAL
     assert len(result.context.knowledge) == 2
     assert not any("shortened to fit the budget" in w

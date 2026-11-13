@@ -1,0 +1,1423 @@
+"""Read-only, bounded file access to one project's directory (Task F2).
+
+The single place where the application touches a project's file contents.
+Everything that reads or searches a project goes through
+:class:`ProjectFileAccess`, which enforces, in this order:
+
+1. **Containment** — a project-relative path is normalised, joined to the
+   root, and its *real* path (symbolic links resolved) must stay inside the
+   real root. Absolute paths, drive letters, UNC paths, ``~`` and ``..``
+   escapes are rejected before anything is touched.
+2. **Ignore rules** — the root's own ignored directory names (imported from
+   the scanner, so the scan and the access layer agree) are never entered.
+3. **File kinds** — only regular files are read: symbolic links are never
+   followed or read, directories are not files, special files are refused.
+4. **Size and content** — a file larger than ``max_file_bytes`` is refused
+   rather than read; a file with NUL bytes (or bytes that do not decode) in
+   its head is refused as binary.
+5. **Budgets** — every read and search is bounded by file count, bytes, hit
+   count and wall-clock seconds; a budget stop is always reported as
+   ``truncated`` with the reason, never silently.
+
+A path check alone would leave a race open: the file can be replaced
+between the check and the open. Every read therefore opens the file first
+and then re-checks *the object it opened* — its type, its attributes, and
+whether its identity is still the path's — and reads through that handle.
+
+Nothing is written, cached to disk, or kept between calls; the object is
+stateless.
+
+File content is untrusted data. The assistant prompt is built elsewhere
+(:mod:`app.projects.assistant`) and marks excerpts as data; this module only
+returns text plus stable facts about it.
+"""
+from __future__ import annotations
+
+import errno
+import os
+import re
+import stat as stat_module
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, Dict, Iterator, List, Optional, Sequence, Tuple
+
+from ..core.paths import case_insensitive_fs, normalise_project_path
+from .scanner import CODE_EXTENSIONS, DEFAULT_IGNORE_DIRS
+
+FILE_ACCESS_VERSION = "1.0"
+
+#: Single-file read ceiling. A source file above it is refused by
+#: :meth:`ProjectFileAccess.read_text`, not silently cut: the caller is told
+#: why (``file_too_large``). A search compares each file's size against it
+#: too, so a larger file is skipped instead of read.
+DEFAULT_MAX_FILE_BYTES = 256 * 1024
+
+#: Default characters returned by one read; the text is cut with a marker.
+DEFAULT_MAX_TEXT_CHARS = 20_000
+
+#: Default search budgets: files visited, bytes read, hits kept, seconds.
+DEFAULT_MAX_SEARCH_FILES = 5_000
+DEFAULT_MAX_SEARCH_BYTES = 20 * 1024 * 1024
+DEFAULT_MAX_SEARCH_HITS = 200
+DEFAULT_MAX_SEARCH_SECONDS = 10.0
+
+#: How much of a file's head is inspected to decide whether it is binary.
+_BINARY_PROBE_BYTES = 8 * 1024
+
+#: Longest line text a search hit keeps.
+_HIT_LINE_CHARS = 200
+
+#: Text files a search may open: the scanner's code extensions plus the
+#: data / documentation formats a project usually keeps in text.
+TEXT_EXTENSIONS: Tuple[str, ...] = tuple(sorted(
+    set(CODE_EXTENSIONS) | {
+        ".json", ".jsonc", ".toml", ".yaml", ".yml", ".ini", ".cfg", ".conf",
+        ".md", ".markdown", ".rst", ".txt", ".adoc", ".csv", ".tsv",
+        ".xml", ".html", ".htm", ".css", ".scss", ".less", ".vue", ".svelte",
+        ".gradle", ".properties", ".dockerfile", ".gitignore", ".editorconfig",
+        ".env", ".sh", ".bash", ".zsh", ".ps1", ".bat", ".cmd",
+    }))
+_TEXT_SUFFIXES = frozenset(TEXT_EXTENSIONS)
+
+#: Files with these names carry no suffix but are text.
+_TEXT_FILE_NAMES = frozenset({
+    "dockerfile", "makefile", "cmakelists.txt", "rakefile", "gemfile",
+    "procfile", "jenkinsfile", ".gitignore", ".gitattributes",
+    ".dockerignore", ".editorconfig", ".env",
+})
+
+# ----------------------------------------------------------------------
+# Error codes (stable; the GUI maps them to Chinese)
+# ----------------------------------------------------------------------
+CODE_INVALID_PATH = "invalid_path"
+CODE_PATH_OUTSIDE_PROJECT = "path_outside_project"
+CODE_IGNORED_PATH = "ignored_path"
+CODE_PATH_NOT_FOUND = "path_not_found"
+CODE_NOT_A_FILE = "not_a_file"
+CODE_NOT_A_DIRECTORY = "not_a_directory"
+CODE_SYMLINK_REJECTED = "symlink_rejected"
+CODE_FILE_TOO_LARGE = "file_too_large"
+CODE_BINARY_FILE = "binary_file"
+CODE_FILE_UNREADABLE = "file_unreadable"
+CODE_PROJECT_ROOT_UNAVAILABLE = "project_root_unavailable"
+CODE_SEARCH_BUDGET_EXHAUSTED = "search_budget_exhausted"
+CODE_INVALID_KEYWORD = "invalid_keyword"
+
+#: Reported by :meth:`ProjectFileAccess.collect` — a request that produced
+#: no material for a reason other than an access refusal. Distinct from the
+#: ``CODE_*`` values above: they describe one request, not a failure.
+MATERIALS_TRUNCATED = "materials_truncated"
+NO_SEARCH_HITS = "no_search_hits"
+
+
+class FileAccessError(Exception):
+    """A refused or failed file access, carrying a stable ``code``.
+
+    The message names no file content and no absolute host path; the GUI
+    shows the code's Chinese label, never this text.
+    """
+
+    def __init__(self, message: str, *, code: str,
+                 path: Optional[str] = None) -> None:
+        super().__init__(message)
+        self.code = code
+        self.path = path
+
+
+# ----------------------------------------------------------------------
+# Results
+# ----------------------------------------------------------------------
+@dataclass(frozen=True)
+class FileReadResult:
+    """One file's text plus the facts that explain how complete it is."""
+
+    path: str                      # project-relative, POSIX separators
+    content: str
+    total_chars: int
+    line_count: int
+    size_bytes: int
+    truncated: bool = False        # content cut at ``max_chars``
+    binary: bool = False           # always False in a successful read
+
+    def to_dict(self) -> Dict[str, object]:
+        return {
+            "path": self.path, "total_chars": self.total_chars,
+            "line_count": self.line_count, "size_bytes": self.size_bytes,
+            "truncated": self.truncated,
+        }
+
+
+@dataclass(frozen=True)
+class DirEntry:
+    """One child of a listed directory."""
+
+    name: str
+    is_directory: bool
+    size_bytes: Optional[int] = None
+
+    def to_dict(self) -> Dict[str, object]:
+        return {"name": self.name, "is_directory": self.is_directory,
+                "size_bytes": self.size_bytes}
+
+
+@dataclass(frozen=True)
+class DirListing:
+    """The regular children of one directory, one level only."""
+
+    path: str
+    entries: Tuple[DirEntry, ...] = ()
+    ignored: Tuple[str, ...] = ()
+
+    def to_dict(self) -> Dict[str, object]:
+        return {"path": self.path,
+                "entries": [entry.to_dict() for entry in self.entries],
+                "ignored": list(self.ignored)}
+
+
+@dataclass(frozen=True)
+class SearchHit:
+    """One matching line: where it is and what it says (clipped)."""
+
+    path: str
+    line: int
+    text: str
+    kind: str = "match"            # "match" | definition kind
+
+    def location(self) -> str:
+        return f"{self.path}:{self.line}"
+
+    def to_dict(self) -> Dict[str, object]:
+        return {"path": self.path, "line": self.line, "text": self.text,
+                "kind": self.kind}
+
+
+@dataclass(frozen=True)
+class SearchResult:
+    """Hits plus everything that says how far the search really looked."""
+
+    query: str
+    hits: Tuple[SearchHit, ...] = ()
+    files_searched: int = 0
+    files_skipped: int = 0
+    bytes_read: int = 0
+    elapsed_ms: int = 0
+    truncated: bool = False
+    truncated_reason: Optional[str] = None
+
+    @property
+    def hit_count(self) -> int:
+        return len(self.hits)
+
+    def to_dict(self) -> Dict[str, object]:
+        return {
+            "query": self.query,
+            "hits": [hit.to_dict() for hit in self.hits],
+            "files_searched": self.files_searched,
+            "files_skipped": self.files_skipped,
+            "bytes_read": self.bytes_read,
+            "elapsed_ms": self.elapsed_ms,
+            "truncated": self.truncated,
+            "truncated_reason": self.truncated_reason,
+        }
+
+
+@dataclass(frozen=True)
+class MaterialError:
+    """A requested file (or search) that could not be provided."""
+
+    request: str
+    code: str
+
+    def to_dict(self) -> Dict[str, object]:
+        return {"request": self.request, "code": self.code}
+
+
+@dataclass(frozen=True)
+class FileMaterials:
+    """The files and searches attached to one assistant question.
+
+    Returned even when part of the request failed: each failure is listed
+    in :attr:`errors` and never blocks the question itself.
+    """
+
+    files: Tuple[FileReadResult, ...] = ()
+    searches: Tuple[SearchResult, ...] = ()
+    errors: Tuple[MaterialError, ...] = ()
+    truncated: bool = False
+
+    @property
+    def total_chars(self) -> int:
+        return (sum(len(item.content) for item in self.files)
+                + sum(len(hit.text) + len(hit.location()) + 8
+                      for search in self.searches for hit in search.hits))
+
+    @property
+    def hit_count(self) -> int:
+        return sum(search.hit_count for search in self.searches)
+
+    def to_dict(self) -> Dict[str, object]:
+        return {
+            "files": [item.to_dict() for item in self.files],
+            "searches": [search.to_dict() for search in self.searches],
+            "errors": [error.to_dict() for error in self.errors],
+            "truncated": self.truncated,
+            "total_chars": self.total_chars,
+        }
+
+
+# ----------------------------------------------------------------------
+# Definition lookup: regex approximations, declared as such
+# ----------------------------------------------------------------------
+#: ``(suffixes, kind, pattern)``. Patterns are compiled with ``{name}``
+#: substituted by :func:`re.escape` of the requested identifier. This is a
+#: *text* approximation, not a parser: a match in a comment or a string is
+#: still reported (the result of every hit says it is approximate).
+_DEFINITION_RULES: Tuple[Tuple[Tuple[str, ...], str, str], ...] = (
+    ((".py", ".pyw"), "class", r"^\s*class\s+{name}\b"),
+    ((".py", ".pyw"), "function", r"^\s*(?:async\s+)?def\s+{name}\s*\("),
+    ((".py", ".pyw"), "variable", r"^[ \t]*{name}\s*(?::[^=\n]+)?=(?!=)"),
+    ((".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".vue", ".svelte"),
+     "class", r"^\s*(?:export\s+)?(?:default\s+)?class\s+{name}\b"),
+    ((".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".vue", ".svelte"),
+     "function",
+     r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*\*?\s*"
+     r"{name}\s*\("),
+    ((".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".vue", ".svelte"),
+     "function",
+     r"^\s*(?:export\s+)?(?:const|let|var)\s+{name}\s*=\s*"
+     r"(?:async\s*)?(?:function\b|\([^)]*\)\s*=>|[A-Za-z_$][\w$]*\s*=>)"),
+    ((".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"), "variable",
+     r"^\s*(?:export\s+)?(?:const|let|var)\s+{name}\s*(?::[^=\n]+)?=(?!=)"),
+    ((".cs",), "class",
+     r"^\s*(?:\[[^\]]*\]\s*)*(?:(?:public|private|protected|internal|"
+     r"abstract|sealed|static|partial)\s+)*(?:class|struct|interface|enum|"
+     r"record)\s+{name}\b"),
+    ((".cs",), "method",
+     r"^\s*(?:\[[^\]]*\]\s*)*(?:(?:public|private|protected|internal|"
+     r"static|virtual|override|abstract|async|sealed|new|extern|"
+     r"partial)\s+)+[\w<>\[\],.?]+\s+{name}\s*(?:<[^>]*>)?\s*\("),
+    ((".java", ".kt", ".kts"), "class",
+     r"^\s*(?:(?:public|private|protected|internal|abstract|final|open|"
+     r"sealed|data|static)\s+)*(?:class|interface|enum|record|object)\s+"
+     r"{name}\b"),
+    ((".go",), "function", r"^\s*func\s+(?:\([^)]*\)\s*)?{name}\s*\("),
+    ((".go",), "variable",
+     r"^\s*(?:var|const)\s+{name}\b|^\s*{name}\s*:?=(?!=)"),
+    ((".rs",), "function", r"^\s*(?:pub\([^)]*\)\s+|pub\s+)?(?:async\s+)?"
+                           r"fn\s+{name}\s*\("),
+    ((".rs",), "class", r"^\s*(?:pub\s+)?(?:struct|enum|trait)\s+{name}\b"),
+    ((".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".hh", ".m", ".mm"),
+     "class", r"^\s*(?:class|struct)\s+{name}\b"),
+)
+
+#: Source suffixes that may carry definitions. Files outside this set only
+#: get an exact text match (``match``), never a definition claim.
+DEFINITION_SUFFIXES: Tuple[str, ...] = tuple(sorted(
+    {suffix for suffixes, _kind, _pattern in _DEFINITION_RULES
+     for suffix in suffixes}))
+
+#: How many files ``find_definitions`` inspects (its own budget).
+DEFAULT_MAX_DEFINITION_FILES = 5_000
+
+_IDENTIFIER = re.compile(r"[A-Za-z_$][A-Za-z0-9_$]*\Z")
+
+
+def _is_identifier(name: str) -> bool:
+    return bool(_IDENTIFIER.match(name or ""))
+
+
+def _compiled_rules(suffix: str, name: str) -> List[Tuple[str, "re.Pattern[str]"]]:
+    escaped = re.escape(name)
+    return [(kind, re.compile(pattern.replace("{name}", escaped)))
+            for suffixes, kind, pattern in _DEFINITION_RULES
+            if suffix in suffixes]
+
+
+# ----------------------------------------------------------------------
+# The access object
+# ----------------------------------------------------------------------
+class ProjectFileAccess:
+    """Read and search one project's files, read-only and bounded.
+
+    ``project_root`` is the registered path (:attr:`ProjectRecord.path`).
+    The root is resolved once at construction; each call checks it still
+    exists so a moved or unmounted project fails with
+    :data:`CODE_PROJECT_ROOT_UNAVAILABLE` instead of reading elsewhere.
+    """
+
+    def __init__(self, project_root: str, *, project_id: Optional[int] = None,
+                 max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+                 max_text_chars: int = DEFAULT_MAX_TEXT_CHARS,
+                 max_search_files: int = DEFAULT_MAX_SEARCH_FILES,
+                 max_search_bytes: int = DEFAULT_MAX_SEARCH_BYTES,
+                 max_search_hits: int = DEFAULT_MAX_SEARCH_HITS,
+                 max_search_seconds: float = DEFAULT_MAX_SEARCH_SECONDS,
+                 max_definition_files: int = DEFAULT_MAX_DEFINITION_FILES,
+                 ignore_dirs: Sequence[str] = DEFAULT_IGNORE_DIRS,
+                 text_extensions: Sequence[str] = TEXT_EXTENSIONS,
+                 clock: Optional[Callable[[], float]] = None) -> None:
+        raw = str(project_root or "").strip()
+        if not raw:
+            raise FileAccessError("project root is empty",
+                                  code=CODE_PROJECT_ROOT_UNAVAILABLE)
+        self.project_id = project_id
+        # ``normalise_project_path`` resolves links; the containment check
+        # below compares against this real root, so a link inside the
+        # project that points outside cannot be used.
+        self._root = Path(normalise_project_path(raw))
+        self._root_lower = self._root.as_posix().lower()
+        self._case_insensitive = case_insensitive_fs(self._root)
+        self.max_file_bytes = max(0, int(max_file_bytes))
+        self.max_text_chars = max(0, int(max_text_chars))
+        self.max_search_files = max(0, int(max_search_files))
+        self.max_search_bytes = max(0, int(max_search_bytes))
+        self.max_search_hits = max(0, int(max_search_hits))
+        self.max_search_seconds = max(0.0, float(max_search_seconds))
+        self.max_definition_files = max(0, int(max_definition_files))
+        self._walk_timed_out = False
+        self._ignore = {name.lower() for name in ignore_dirs}
+        self._text_suffixes = frozenset(ext.lower() for ext in text_extensions)
+        self._clock = clock or time.monotonic
+
+    # ------------------------------------------------------------------
+    # Properties
+    # ------------------------------------------------------------------
+    @property
+    def root(self) -> Path:
+        return self._root
+
+    def root_available(self) -> bool:
+        try:
+            return self._root.is_dir() and not _is_link(self._root)
+        except OSError:
+            return False
+
+    # ------------------------------------------------------------------
+    # Path safety
+    # ------------------------------------------------------------------
+    def resolve(self, relative: str) -> Path:
+        """The real path of ``relative`` inside the project, or raise.
+
+        Refusals (all :class:`FileAccessError`, with codes): empty or
+        non-text; absolute paths, drive letters, UNC paths, ``~``;
+        ``..`` that leaves the project; an ignored top-level directory; a
+        link — a symbolic link, or a Windows junction / reparse point — in
+        any component; a real path outside the project; a missing path.
+
+        ``resolve`` is a *check*, not a guarantee: the caller must re-check
+        the object it actually opens (see :meth:`_read_bytes`), because the
+        path can be replaced between this check and the open.
+        """
+        if not self.root_available():
+            raise FileAccessError("project root is unavailable",
+                                  code=CODE_PROJECT_ROOT_UNAVAILABLE)
+        text = str(relative or "").strip()
+        if not text:
+            raise FileAccessError("path is empty", code=CODE_INVALID_PATH)
+        if "\x00" in text:
+            raise FileAccessError("path contains a NUL byte",
+                                  code=CODE_INVALID_PATH)
+        # Absolute in any of its spellings, whatever the host OS.
+        normalised = text.replace("\\", "/")
+        if (normalised.startswith("/") or normalised.startswith("~")
+                or re.match(r"[A-Za-z]:", normalised)
+                or normalised.startswith("//")):
+            raise FileAccessError("absolute paths are not accepted",
+                                  code=CODE_PATH_OUTSIDE_PROJECT, path=text)
+        parts = [part for part in normalised.split("/")
+                 if part not in ("", ".")]
+        if any(part == ".." for part in parts):
+            # A ``..`` is legal only when the joined path stays inside.
+            joined = os.path.join(self._root.as_posix(), *parts)
+            if not self._inside_root(Path(os.path.abspath(joined))):
+                raise FileAccessError("path leaves the project",
+                                      code=CODE_PATH_OUTSIDE_PROJECT,
+                                      path=text)
+            parts = [part for part in os.path.normpath(
+                "/".join(parts)).split("/") if part not in ("", ".")]
+        relative_path = "/".join(parts)
+        first = relative_path.split("/", 1)[0].lower()
+        if first in self._ignore:
+            raise FileAccessError("path is inside an ignored directory",
+                                  code=CODE_IGNORED_PATH, path=relative_path)
+        candidate = self._root.joinpath(*relative_path.split("/")) \
+            if relative_path else self._root
+        try:
+            if _is_link(candidate):
+                raise FileAccessError("links are not read",
+                                      code=CODE_SYMLINK_REJECTED,
+                                      path=relative_path)
+            # Every component, not only the last, must be link-free.
+            self._check_components(relative_path)
+            real = Path(os.path.realpath(str(candidate)))
+        except FileAccessError:
+            raise
+        except OSError as error:
+            raise FileAccessError("path cannot be resolved",
+                                  code=CODE_PATH_NOT_FOUND,
+                                  path=relative_path) from error
+        if not self._inside_root(real):
+            raise FileAccessError("path leaves the project",
+                                  code=CODE_PATH_OUTSIDE_PROJECT,
+                                  path=relative_path)
+        if not real.exists():
+            raise FileAccessError("path does not exist",
+                                  code=CODE_PATH_NOT_FOUND,
+                                  path=relative_path)
+        # The real path is checked again, after existence, so Windows
+        # short (8.3) spellings and any remaining link resolve away first.
+        if not self._inside_root(real):
+            raise FileAccessError("path leaves the project",
+                                  code=CODE_PATH_OUTSIDE_PROJECT,
+                                  path=relative_path)
+        return real
+
+    def _check_components(self, relative_path: str) -> None:
+        """No intermediate directory of the path may be a link.
+
+        A symbolic link and a Windows junction / reparse point are both
+        refused: ``Path.is_symlink()`` alone does not see a junction.
+        """
+        if not relative_path:
+            return
+        current = self._root
+        for part in relative_path.split("/")[:-1]:
+            current = current / part
+            try:
+                if _is_link(current):
+                    raise FileAccessError(
+                        "symbolic links are not followed",
+                        code=CODE_SYMLINK_REJECTED, path=relative_path)
+            except OSError:
+                raise FileAccessError(
+                    "path cannot be resolved",
+                    code=CODE_PATH_NOT_FOUND, path=relative_path) from None
+
+    def _inside_root(self, path: Path) -> bool:
+        text = path.as_posix()
+        if self._case_insensitive:
+            text, root = text.lower(), self._root_lower
+        else:
+            root = self._root.as_posix()
+        return text == root or text.startswith(root.rstrip("/") + "/")
+
+    def relative_of(self, path: Path) -> str:
+        """POSIX path of ``path`` relative to the root (display form)."""
+        try:
+            return path.relative_to(self._root).as_posix()
+        except ValueError:
+            return path.name
+
+    # ------------------------------------------------------------------
+    # Reading
+    # ------------------------------------------------------------------
+    def read_text(self, relative: str, *,
+                  max_chars: Optional[int] = None) -> FileReadResult:
+        """Read one project text file, within the size and char limits.
+
+        Raises :class:`FileAccessError` for every refusal; a successful
+        read may still be ``truncated`` (content cut at ``max_chars``).
+        """
+        limit = self.max_text_chars if max_chars is None else max(0, int(
+            max_chars))
+        real = self.resolve(relative)
+        display = self.relative_of(real)
+        try:
+            stats = real.lstat()
+        except OSError as error:
+            raise FileAccessError("file cannot be inspected",
+                                  code=CODE_FILE_UNREADABLE,
+                                  path=display) from error
+        if not stat_module.S_ISREG(stats.st_mode):
+            raise FileAccessError("not a regular file", code=CODE_NOT_A_FILE,
+                                  path=display)
+        size = int(stats.st_size)
+        if size > self.max_file_bytes:
+            raise FileAccessError(
+                f"file is larger than {self.max_file_bytes} bytes",
+                code=CODE_FILE_TOO_LARGE, path=display)
+        # ``_read_bytes`` re-checks the object it opened: that one, not the
+        # one inspected above, is what gets read.
+        raw, size = self._read_bytes(real, display)
+        if _looks_binary(raw):
+            raise FileAccessError("file is binary", code=CODE_BINARY_FILE,
+                                  path=display)
+        text = _decode(raw)
+        return _read_result(display, text, size, limit)
+
+    def list_dir(self, relative: str = "") -> DirListing:
+        """The regular children of one directory (one level)."""
+        real = self.resolve(relative) if relative else self._root_checked()
+        display = self.relative_of(real) if real != self._root else ""
+        if not real.is_dir():
+            raise FileAccessError("not a directory",
+                                  code=CODE_NOT_A_DIRECTORY, path=display)
+        entries: List[DirEntry] = []
+        ignored: List[str] = []
+        try:
+            with os.scandir(real) as scanned:
+                for entry in scanned:
+                    try:
+                        if _entry_is_link(entry):
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            if entry.name.lower() in self._ignore:
+                                ignored.append(entry.name)
+                                continue
+                            entries.append(DirEntry(entry.name, True))
+                        elif entry.is_file(follow_symlinks=False):
+                            entries.append(DirEntry(
+                                entry.name, False,
+                                int(entry.stat(follow_symlinks=False).st_size)))
+                    except OSError:
+                        continue
+        except OSError as error:
+            raise FileAccessError("directory cannot be listed",
+                                  code=CODE_FILE_UNREADABLE,
+                                  path=display) from error
+        entries.sort(key=lambda item: (not item.is_directory,
+                                       item.name.lower(), item.name))
+        return DirListing(display, tuple(entries), tuple(sorted(ignored)))
+
+    def _root_checked(self) -> Path:
+        if not self.root_available():
+            raise FileAccessError("project root is unavailable",
+                                  code=CODE_PROJECT_ROOT_UNAVAILABLE)
+        return self._root
+
+    def _read_bytes(self, real: Path, display: str) -> Tuple[bytes, int]:
+        """Open ``real`` and read it, returning ``(bytes, size)``.
+
+        The object is checked *after* it is opened, not only by path: the
+        opened handle's identity (``fstat``) must match ``real``'s current
+        identity, so a file replaced in the gap between the path checks and
+        this open — swapped for a link, or for something outside — is
+        refused instead of read. That identity cannot be established (a
+        platform reporting no device or inode, or a second stat that
+        disagrees) is a refusal, never a pass. On Windows the same handle is
+        also asked for its own path (``GetFinalPathNameByHandleW``): the
+        kernel resolves *what was opened*, so a junction or reparse point in
+        the middle of the path cannot hide behind a matching identity. No
+        second handle is opened by name to check — the check describes the
+        object that is read, or it says it could not.
+        """
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) \
+            | getattr(os, "O_NOINHERIT", 0)
+        nofollow = getattr(os, "O_NOFOLLOW", 0)
+        try:
+            try:
+                descriptor = os.open(real, flags | nofollow)
+            except OSError as error:
+                if nofollow and error.errno in (errno.ELOOP,
+                                                getattr(errno, "EMLINK", -1)):
+                    raise FileAccessError("links are not read",
+                                          code=CODE_SYMLINK_REJECTED,
+                                          path=display) from error
+                raise
+            with os.fdopen(descriptor, "rb") as handle:
+                opened = os.fstat(handle.fileno())
+                size = self._verify_opened(real, handle.fileno(), opened,
+                                           display)
+                if size > self.max_file_bytes:
+                    raise FileAccessError(
+                        f"file is larger than {self.max_file_bytes} bytes",
+                        code=CODE_FILE_TOO_LARGE, path=display)
+                return handle.read(self.max_file_bytes + 1), size
+        except FileAccessError:
+            raise
+        except OSError as error:
+            raise FileAccessError("file cannot be read",
+                                  code=CODE_FILE_UNREADABLE,
+                                  path=display) from error
+
+    def _verify_opened(self, real: Path, descriptor: int,
+                       opened: "os.stat_result", display: str) -> int:
+        """Refuse an opened object that is not the checked regular file.
+
+        ``descriptor`` is the already-opened handle being read. Nothing in
+        this check opens the path again: what is compared, and what is
+        asked for its final path on Windows, is the object that will be
+        read.
+        """
+        try:
+            current = os.lstat(real)
+        except OSError as error:
+            raise FileAccessError(
+                "file was replaced while it was being opened",
+                code=CODE_SYMLINK_REJECTED, path=display) from error
+        # The checks on what was opened come first: a path that is now a
+        # link fails because of the link, not because its target differs.
+        if _is_handle_reparse_point(current) \
+                or stat_module.S_ISLNK(current.st_mode):
+            raise FileAccessError("links are not read",
+                                  code=CODE_SYMLINK_REJECTED, path=display)
+        if not stat_module.S_ISREG(opened.st_mode):
+            raise FileAccessError("not a regular file",
+                                  code=CODE_SYMLINK_REJECTED, path=display)
+        if _is_handle_reparse_point(opened):
+            raise FileAccessError("links are not read",
+                                  code=CODE_SYMLINK_REJECTED, path=display)
+        if not _same_identity(opened, current):
+            raise FileAccessError(
+                "file was replaced while it was being opened",
+                code=CODE_SYMLINK_REJECTED, path=display)
+        final = self._final_path(descriptor)
+        if final is not None and not self._inside_root(final):
+            raise FileAccessError("links are not read",
+                                  code=CODE_SYMLINK_REJECTED, path=display)
+        if final is None:
+            # The kernel could not name the handle, so the containment of
+            # the object actually opened is unproven. The unix identity
+            # check above is not weakened on unix; on Windows (where a
+            # hash-based inode alone cannot tell a file from the same file
+            # reached through a junction for certain) an unnamed handle is
+            # refused.
+            if os.name == "nt":
+                raise FileAccessError(
+                    "file was replaced while it was being opened",
+                    code=CODE_SYMLINK_REJECTED, path=display)
+        return int(opened.st_size)
+
+    def _final_path(self, descriptor: int) -> Optional[Path]:
+        """Where the opened handle really leads, or ``None``.
+
+        The name comes from the handle being read
+        (:func:`_handle_final_path`), never from a fresh open of the path:
+        a path opened a second time can describe a different object.
+        ``None`` means the platform cannot answer; see
+        :func:`_handle_final_path` for why that is not a silent pass.
+        """
+        return _handle_final_path(descriptor)
+
+    # ------------------------------------------------------------------
+    # Search
+    # ------------------------------------------------------------------
+    def search(self, keyword: str, *, case_sensitive: bool = False,
+               max_hits: Optional[int] = None,
+               max_chars: Optional[int] = None,
+               max_hit_chars: Optional[int] = None) -> SearchResult:
+        """Find a literal keyword in the project's text files, line by line.
+
+        The keyword is a literal string, never a regular expression. Hits
+        are reported as ``path:line`` with the line clipped; every budget
+        stop marks the result ``truncated`` with its reason. ``max_hit_chars``
+        bounds the text of all hits together (a search that runs out stops
+        with reason ``chars``); ``max_chars`` bounds each file's text before
+        matching, which only shortens lines at the very end of a file.
+        """
+        needle = str(keyword or "")
+        if not needle.strip():
+            raise FileAccessError("keyword is empty",
+                                  code=CODE_INVALID_KEYWORD)
+        if "\x00" in needle:
+            raise FileAccessError("keyword contains a NUL byte",
+                                  code=CODE_INVALID_KEYWORD)
+        limit = self.max_search_hits if max_hits is None else max(0, int(
+            max_hits))
+        return self._scan_lines(
+            query=needle, case_sensitive=case_sensitive, max_hits=limit,
+            max_chars=max_chars,
+            max_hit_chars=(None if max_hit_chars is None
+                           else max(0, int(max_hit_chars))))
+
+    def find_definitions(self, name: str, *,
+                         max_hits: Optional[int] = None) -> SearchResult:
+        """Find class / function / variable definitions of ``name``.
+
+        A *regex approximation* over known source suffixes, not a parser:
+        a match inside a comment or string is still reported. What a
+        language can be found by is exactly what ``_DEFINITION_RULES``
+        lists — Python class / function / variable, JavaScript and
+        TypeScript class / function (including arrow-function
+        assignments) / variable, C# type declarations and methods
+        (``method``, whether static or not), Java / Kotlin class-like
+        declarations (``class``, also interface / enum / record / object),
+        Go function (including methods) / variable, Rust function and
+        type-like declarations (``class``, also struct / enum / trait),
+        C / C++ class and struct. Anything else is only a text match.
+        Non-source files are not searched at all here.
+        """
+        identifier = str(name or "").strip()
+        if not _is_identifier(identifier):
+            raise FileAccessError("name is not a single identifier",
+                                  code=CODE_INVALID_KEYWORD)
+        limit = self.max_search_hits if max_hits is None else max(0, int(
+            max_hits))
+        # A definition lookup looks at source files only: it is bounded by
+        # its own file budget, never by the wider keyword-search one.
+        return self._walk_scan(
+            query=identifier, case_sensitive=True, max_hits=limit,
+            max_chars=None, definitions=True,
+            max_files=self.max_definition_files)
+
+    def _scan_lines(self, *, query: str, case_sensitive: bool, max_hits: int,
+                    max_chars: Optional[int],
+                    max_hit_chars: Optional[int] = None,
+                    definitions: bool = False) -> SearchResult:
+        return self._walk_scan(
+            query=query, case_sensitive=case_sensitive, max_hits=max_hits,
+            max_chars=max_chars, max_hit_chars=max_hit_chars,
+            definitions=definitions, max_files=self.max_search_files)
+
+    def _walk_scan(self, *, query: str, case_sensitive: bool, max_hits: int,
+                   max_chars: Optional[int], definitions: bool,
+                   max_files: int,
+                   max_hit_chars: Optional[int] = None) -> SearchResult:
+        """Walk the project and match ``query`` line by line.
+
+        Two budgets bound the visit: the number of candidate files the walk
+        yields — every file it reaches counts, whether it is then read,
+        skipped as non-text, too large or binary, or fails to open — and
+        the wall clock, checked inside the walk as well (a directory scan
+        and sort count against it). Reads are bounded by bytes and hits,
+        and the kept hits' text by ``max_hit_chars``.
+        """
+        started = self._clock()
+        self._root_checked()
+        hits: List[SearchHit] = []
+        visited = 0
+        files = 0
+        skipped = 0
+        bytes_read = 0
+        reason: Optional[str] = None
+        needle = query if case_sensitive else query.lower()
+
+        if max_hits <= 0:
+            # A zero hit budget is honoured: nothing is read, all truncated.
+            return SearchResult(query=query, truncated=True,
+                                truncated_reason="hits")
+        if self._elapsed(started) >= self.max_search_seconds:
+            # Over before the first file: the walk stops in the same place a
+            # budget stop between files would, and says so.
+            return SearchResult(query=query, truncated=True,
+                                truncated_reason="time")
+        walk = self._walk_files(started)
+        try:
+            while True:
+                if self._elapsed(started) >= self.max_search_seconds:
+                    # Checked before each pull, not after it: time spent
+                    # scanning the next directory counts even when that
+                    # directory then ends the walk.
+                    reason = "time"
+                    break
+                if visited >= max_files:
+                    # Checked before the pull as well: once the file budget
+                    # is spent no further candidate is taken from the walk,
+                    # not even one that would only be thrown away.
+                    reason = "files"
+                    break
+                item = next(walk, None)
+                if item is None:
+                    # A walk ended by its own time check (inside a
+                    # directory's scan or sort) looks like a finished walk
+                    # here; the flag says which one it was.
+                    if self._walk_timed_out:
+                        reason = "time"
+                    break
+                relative, real = item
+                visited += 1
+                suffix = Path(relative).suffix.lower()
+                if definitions and suffix not in DEFINITION_SUFFIXES:
+                    continue
+                if not definitions and not self._is_text_file(relative):
+                    skipped += 1
+                    continue
+                try:
+                    size = int(real.lstat().st_size)
+                except OSError:
+                    skipped += 1
+                    continue
+                if size > self.max_file_bytes:
+                    skipped += 1
+                    continue
+                if bytes_read + size > self.max_search_bytes:
+                    reason = "bytes"
+                    break
+                try:
+                    raw, size = self._read_bytes(real, relative)
+                except FileAccessError:
+                    skipped += 1
+                    continue
+                if _looks_binary(raw):
+                    skipped += 1
+                    continue
+                files += 1
+                bytes_read += len(raw)
+                text = _decode(raw)
+                if max_chars is not None:
+                    text = _clip(text, max(0, int(max_chars)))[0]
+                found = self._match_lines(
+                    text, relative, query, needle, case_sensitive, hits,
+                    max_hits, definitions, max_hit_chars)
+                if found:
+                    reason = found
+                    break
+        finally:
+            walk.close()
+
+        elapsed_ms = int(self._elapsed(started) * 1000)
+        return SearchResult(
+            query=query, hits=tuple(hits), files_searched=files,
+            files_skipped=skipped, bytes_read=bytes_read,
+            elapsed_ms=elapsed_ms, truncated=reason is not None,
+            truncated_reason=reason)
+
+    def _match_lines(self, text: str, relative: str, query: str, needle: str,
+                     case_sensitive: bool, hits: List[SearchHit],
+                     max_hits: int, definitions: bool,
+                     max_hit_chars: Optional[int] = None
+                     ) -> Optional[str]:
+        """Add hits from one file; return the budget that stopped it.
+
+        ``None`` means "keep going". A hit is kept only while the total
+        text of all kept hits (line + location) stays within
+        ``max_hit_chars``; when the next one would not fit, the search
+        stops with reason ``chars`` — its hits are never over budget.
+        """
+        rules = (_compiled_rules(Path(relative).suffix.lower(), query)
+                 if definitions else [])
+        used = sum(len(hit.text) + len(hit.location()) + 8 for hit in hits) \
+            if max_hit_chars is not None else 0
+        for number, line in enumerate(text.splitlines(), start=1):
+            if definitions:
+                kind = self._definition_kind(line, rules)
+                if kind is None:
+                    continue
+            elif (line if case_sensitive else line.lower()).find(needle) < 0:
+                continue
+            hit = SearchHit(relative, number,
+                            _clip(line.strip(), _HIT_LINE_CHARS)[0],
+                            kind if definitions else "match")
+            if max_hit_chars is not None:
+                cost = len(hit.text) + len(hit.location()) + 8
+                if used + cost > max_hit_chars:
+                    return "chars"
+                used += cost
+            hits.append(hit)
+            if len(hits) >= max_hits:
+                return "hits"
+        return None
+
+    @staticmethod
+    def _definition_kind(line: str,
+                         rules: List[Tuple[str, "re.Pattern[str]"]]
+                         ) -> Optional[str]:
+        for kind, pattern in rules:
+            if pattern.search(line):
+                return kind
+        return None
+
+    # ------------------------------------------------------------------
+    # Materials: files + searches for one question
+    # ------------------------------------------------------------------
+    def collect(self, file_paths: Sequence[str] = (),
+                keywords: Sequence[str] = (), *,
+                max_chars: Optional[int] = None) -> FileMaterials:
+        """Read the requested files and run the requested searches.
+
+        Failures are recorded per request and never raised: attaching a
+        material must not block the question.
+
+        ``max_chars`` bounds the material *content* — the text of the file
+        excerpts plus, for each hit, its line and ``path:line`` location —
+        and it is one budget shared by *both* kinds of material: each file
+        excerpt (truncation marker included) is cut to what is left, every
+        search is given what is left after them (as ``max_hit_chars``) and
+        its hits stop before they would exceed it, and once nothing is left
+        a search reports no hits and the next file is listed as not
+        included (``materials_truncated``) rather than dropped silently.
+        :attr:`FileMaterials.total_chars` is exactly that content and so
+        never exceeds ``max_chars``.
+
+        The prompt that wraps these materials adds its own tags, headers
+        and ``materials_status`` lines around the content; those wrapper
+        characters are outside this budget by design (see
+        :mod:`app.projects.assistant`).
+        """
+        budget = self.max_text_chars if max_chars is None else max(0, int(
+            max_chars))
+        files: List[FileReadResult] = []
+        searches: List[SearchResult] = []
+        errors: List[MaterialError] = []
+        truncated = False
+        used = 0
+        for request in _unique(file_paths):
+            try:
+                result = self.read_text(request)
+            except FileAccessError as error:
+                errors.append(MaterialError(request, error.code))
+                continue
+            remaining = budget - used
+            if remaining <= 0:
+                errors.append(MaterialError(request, MATERIALS_TRUNCATED))
+                truncated = True
+                continue
+            if len(result.content) > remaining:
+                # ``_clip`` reserves room for its truncation marker, so the
+                # clipped excerpt fits in ``remaining`` exactly.
+                result = _read_result(result.path, result.content,
+                                      result.size_bytes, remaining)
+                truncated = True
+            files.append(result)
+            used += len(result.content)
+        for keyword in _unique(keywords):
+            remaining = budget - used
+            if remaining <= 0:
+                searches.append(SearchResult(query=keyword, truncated=True,
+                                             truncated_reason="chars"))
+                errors.append(MaterialError(keyword, MATERIALS_TRUNCATED))
+                truncated = True
+                continue
+            try:
+                result = self.search(keyword, max_hit_chars=remaining)
+            except FileAccessError as error:
+                errors.append(MaterialError(keyword, error.code))
+                continue
+            if result.truncated:
+                truncated = True
+            if not result.hits:
+                errors.append(MaterialError(keyword, NO_SEARCH_HITS))
+            searches.append(result)
+            used += sum(len(hit.text) + len(hit.location()) + 8
+                        for hit in result.hits)
+        return FileMaterials(tuple(files), tuple(searches), tuple(errors),
+                             truncated)
+
+    # ------------------------------------------------------------------
+    # Walking
+    # ------------------------------------------------------------------
+    def _walk_files(self, started: float) -> Iterator[Tuple[str, Path]]:
+        """Every candidate regular file below the root, in a stable order.
+
+        Ignored directories and links (symbolic links, junctions / reparse
+        points) are never entered or yielded. The walk shares the caller's
+        clock: once the time budget is spent it stops — inside a directory
+        being enumerated, and inside the ordering that follows (a bounded
+        chunked sort whose key checks the clock while it runs), so a huge
+        directory cannot overrun the budget while its entries are being
+        collected, ordered or yielded.
+
+        A walk that stops on time sets :attr:`_walk_timed_out`; the search
+        reads it once the walk ends so a budget crossed *inside* the walk
+        is reported as ``time`` instead of looking like a finished walk.
+        """
+        self._walk_timed_out = False
+        deadline = started + self.max_search_seconds
+        root = self._root
+        stack: List[Path] = [root]
+        while stack:
+            if self._clock() >= deadline:
+                self._walk_timed_out = True
+                return
+            directory = stack.pop()
+            # The caller decides how a spent budget is reported; nothing is
+            # handed over from a directory that was itself past the end.
+            if self._clock() >= deadline:
+                self._walk_timed_out = True
+                return
+            files: List[Tuple[str, Path]] = []
+            directories: List[Path] = []
+            # The directory is enumerated lazily — never materialised into
+            # one list first — and the clock is checked while the entries
+            # stream past, so a directory of any size stays inside the
+            # budget instead of blowing past it in one scandir() call.
+            try:
+                with os.scandir(directory) as scanned:
+                    for index, entry in enumerate(scanned):
+                        if index % 64 == 0 and self._clock() >= deadline:
+                            self._walk_timed_out = True
+                            return
+                        try:
+                            if _entry_is_link(entry):
+                                continue
+                            if entry.is_dir(follow_symlinks=False):
+                                if entry.name.lower() not in self._ignore:
+                                    directories.append(Path(entry.path))
+                            elif entry.is_file(follow_symlinks=False):
+                                files.append((self.relative_of(Path(entry.path)),
+                                              Path(entry.path)))
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+            # The directory is only ordered once it is fully enumerated;
+            # the ordering itself is bounded and checked (see _ordered).
+            ordered = self._ordered(files, lazy_key=True, deadline=deadline)
+            if ordered is None:
+                return
+            for item in ordered:
+                yield item
+            ordered_directories = self._ordered(directories, lazy_key=False,
+                                                deadline=deadline)
+            if ordered_directories is None:
+                return
+            stack.extend(reversed(ordered_directories))
+
+    def _ordered(self, values: List, *, lazy_key: bool,
+                 deadline: float) -> Optional[List]:
+        """``values`` in their stable order, or ``None`` once time is spent.
+
+        A bounded sort: the list is cut into :data:`_SORT_CHUNK` slices,
+        each slice sorted on its own, and the sorted slices merged pairwise
+        (bounded loops, not a tournament of every element), with the clock
+        checked between every slice, every merge and every sweep of a merge
+        — so no single step of the ordering can run past the budget. The
+        clock is checked *during* each slice's sort as well: the key
+        function, which the sort itself calls, raises :class:`_WalkTimeout`
+        once the budget is spent, so a slice being ordered is interrupted
+        where it runs, not only before or after it. ``None`` means the time
+        budget was crossed; :attr:`_walk_timed_out` records why.
+        """
+        if len(values) <= 1:
+            if self._clock() >= deadline:
+                self._walk_timed_out = True
+                return None
+            return list(values)
+        ordered: List[List] = []
+        for start in range(0, len(values), _SORT_CHUNK):
+            if self._clock() >= deadline:
+                self._walk_timed_out = True
+                return None
+            chunk = values[start:start + _SORT_CHUNK]
+            try:
+                chunk.sort(key=_stopping_key(_file_key if lazy_key
+                                             else _directory_key,
+                                             self._clock, deadline))
+            except _WalkTimeout:
+                self._walk_timed_out = True
+                return None
+            if self._clock() >= deadline:
+                self._walk_timed_out = True
+                return None
+            ordered.append(chunk)
+        while len(ordered) > 1:
+            merged: List[List] = []
+            for index in range(0, len(ordered), 2):
+                if self._clock() >= deadline:
+                    self._walk_timed_out = True
+                    return None
+                if index + 1 == len(ordered):
+                    merged.append(ordered[index])
+                    continue
+                pair = self._merge(ordered[index], ordered[index + 1],
+                                   lazy_key=lazy_key, deadline=deadline)
+                if pair is None:
+                    self._walk_timed_out = True
+                    return None
+                merged.append(pair)
+            ordered = merged
+        return ordered[0]
+
+    def _merge(self, left: List, right: List, *, lazy_key: bool,
+               deadline: float) -> Optional[List]:
+        """Merge two sorted slices, checking the clock as the sweep goes."""
+        key = _file_key if lazy_key else _directory_key
+        result: List = []
+        left_index = right_index = 0
+        while left_index < len(left) and right_index < len(right):
+            if len(result) % _MERGE_STEP == 0 and self._clock() >= deadline:
+                return None
+            if key(left[left_index]) <= key(right[right_index]):
+                result.append(left[left_index])
+                left_index += 1
+            else:
+                result.append(right[right_index])
+                right_index += 1
+        # The tails are appended in bounded segments too: one extend() over a
+        # long remaining run would be a window the clock never sees.
+        if not self._append_tail(result, left, left_index, deadline):
+            return None
+        if not self._append_tail(result, right, right_index, deadline):
+            return None
+        if self._clock() >= deadline:
+            return None
+        return result
+
+    def _append_tail(self, result: List, source: List, start: int,
+                     deadline: float) -> bool:
+        """Append ``source[start:]`` in segments of at most 64, clock between.
+
+        ``False`` means the time budget was crossed; the merge is abandoned.
+        """
+        for begin in range(start, len(source), _MERGE_STEP):
+            if self._clock() >= deadline:
+                return False
+            result.extend(source[begin:begin + _MERGE_STEP])
+        return True
+
+    def _elapsed(self, started: float) -> float:
+        """Seconds since ``started``, never negative.
+
+        Some platforms carry a coarse monotonic clock. A reading that goes
+        backwards is treated as no time passing, not as a negative elapsed
+        value that would defeat the budget check.
+        """
+        return max(0.0, self._clock() - started)
+
+    def _is_text_file(self, relative: str) -> bool:
+        name = relative.rsplit("/", 1)[-1].lower()
+        if name in _TEXT_FILE_NAMES:
+            return True
+        return Path(name).suffix.lower() in self._text_suffixes
+
+
+# ----------------------------------------------------------------------
+# Helpers
+# ----------------------------------------------------------------------
+#: Windows constants for :func:`_handle_final_path`.
+_FILE_NAME_NORMALIZED = 0x0             # GetFinalPathNameByHandleW flag
+_VOLUME_NAME_DOS = 0x0
+_ATTR_REPARSE_POINT = 0x400            # FILE_ATTRIBUTE_REPARSE_POINT
+
+#: How many entries one bounded sort step orders at a time.
+_SORT_CHUNK = 512
+
+#: How many entries a merge appends or compares between clock checks.
+_MERGE_STEP = 64
+
+
+class _WalkTimeout(Exception):
+    """The walk's time budget was crossed while entries were being ordered."""
+
+
+def _file_key(pair: Tuple[str, Path]) -> str:
+    """Order files by their project-relative path, case-insensitively."""
+    return pair[0].lower()
+
+
+def _directory_key(path: Path) -> str:
+    """Order directories by their name, case-insensitively."""
+    return path.name.lower()
+
+
+def _stopping_key(key, clock, deadline: float):
+    """``key``, but raises :class:`_WalkTimeout` once the clock is spent.
+
+    A list's ``sort(key=...)`` calls this function from inside the sort
+    itself, so the budget is checked while the ordering runs — not only
+    before and after it.
+    """
+    def checked(value):
+        if clock() >= deadline:
+            raise _WalkTimeout()
+        return key(value)
+    return checked
+
+
+def _handle_final_path(descriptor: int) -> Optional[Path]:
+    """Where the *opened* handle really leads, per the Windows kernel.
+
+    ``descriptor`` is a file descriptor that is already open and will be
+    read. Its OS handle is taken from it (``msvcrt.get_osfhandle``) and
+    asked directly — no second ``CreateFile`` by name, which could describe
+    a different object than the one being read. The handle is borrowed,
+    not owned: it is not closed here, the caller's ``os.fdopen`` closes it.
+
+    The kernel resolves what the handle refers to, so a path that leads
+    through a junction, symbolic link or reparse point answers with the
+    real target name; the caller compares that against the project root.
+    ``None`` on every other platform and whenever the kernel's answer is
+    unavailable; the caller decides what that means (see
+    :meth:`ProjectFileAccess._verify_opened`: on Windows it is a refusal).
+    """
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        import msvcrt
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        get_final_path = kernel32.GetFinalPathNameByHandleW
+        get_final_path.argtypes = [wintypes.HANDLE, wintypes.LPWSTR,
+                                   wintypes.DWORD, wintypes.DWORD]
+        get_final_path.restype = wintypes.DWORD
+
+        handle = msvcrt.get_osfhandle(descriptor)
+        if not handle or handle == -1:
+            return None
+        handle = wintypes.HANDLE(handle)
+        flags = _FILE_NAME_NORMALIZED | (_VOLUME_NAME_DOS << 1)
+        needed = get_final_path(handle, None, 0, flags)
+        if not needed:
+            return None
+        buffer = ctypes.create_unicode_buffer(needed + 1)
+        written = get_final_path(handle, buffer, needed + 1, flags)
+        if not written or written > needed:
+            return None
+        raw = buffer.value
+    except (ImportError, AttributeError, OSError, TypeError, ValueError):
+        return None
+    if raw.startswith("\\\\?\\UNC\\"):
+        raw = "\\\\" + raw[len("\\\\?\\UNC\\"):]
+    elif raw.startswith("\\\\?\\"):
+        raw = raw[len("\\\\?\\"):]
+    return Path(raw) if raw else None
+
+
+def _is_reparse_point(path: Path) -> bool:
+    """True when ``path`` itself is a Windows junction / reparse point."""
+    try:
+        return bool(getattr(os.lstat(path), "st_file_attributes", 0)
+                    & _ATTR_REPARSE_POINT)
+    except OSError:
+        return False
+
+
+def _is_link(path: Path) -> bool:
+    """A symbolic link — or, on Windows, a junction / reparse point.
+
+    ``Path.is_symlink()`` does not see a junction: a junction is a
+    directory whose attributes carry the reparse-point bit, and following
+    it leaves the project silently. Both count as a link here.
+    """
+    try:
+        if path.is_symlink():
+            return True
+    except OSError:
+        return False
+    return _is_reparse_point(path)
+
+
+def _entry_is_link(entry: "os.DirEntry") -> bool:
+    """:func:`_is_link` for a directory-walk entry (no extra stat)."""
+    try:
+        if entry.is_symlink():
+            return True
+        stats = entry.stat(follow_symlinks=False)
+    except OSError:
+        return False
+    return bool(getattr(stats, "st_file_attributes", 0) & _ATTR_REPARSE_POINT)
+
+
+def _is_handle_reparse_point(stats: "os.stat_result") -> bool:
+    """What was opened carries the reparse-point bit (a link or junction)."""
+    return bool(getattr(stats, "st_file_attributes", 0) & _ATTR_REPARSE_POINT)
+
+
+def _same_identity(opened: "os.stat_result", current: "os.stat_result") \
+        -> bool:
+    """Whether two stats describe the same file object.
+
+    Compares device and inode numbers. When either side reports no device
+    or inode (a zero), identity *cannot be verified* — that is not a pass.
+    The answer is ``False`` so the caller refuses the read: an identity
+    that cannot be checked is treated as not proven, never as proven. On
+    filesystems that do report both numbers this only triggers in the
+    replacement race it exists to catch.
+    """
+    if not opened.st_dev or not opened.st_ino \
+            or not current.st_dev or not current.st_ino:
+        return False
+    return (opened.st_dev, opened.st_ino) == (current.st_dev, current.st_ino)
+
+
+def _unique(values: Sequence[str]) -> List[str]:
+    seen = set()
+    result: List[str] = []
+    for value in values or ():
+        text = str(value or "").strip()
+        # Same file, different spelling (``./x``, ``pkg/../x``, case on a
+        # case-insensitive filesystem) is one request.
+        key = os.path.normpath(text.replace("\\", "/")).lower()
+        if text and key not in seen:
+            seen.add(key)
+            result.append(text)
+    return result
+
+
+def _looks_binary(raw: bytes) -> bool:
+    """NUL in the head, or a high share of bytes that cannot start UTF-8."""
+    head = raw[:_BINARY_PROBE_BYTES]
+    if b"\x00" in head:
+        return True
+    if not head:
+        return False
+    try:
+        head.decode("utf-8")
+        return False
+    except UnicodeDecodeError as error:
+        # A cut in the middle of a multi-byte character at the probe edge is
+        # not binary; decoding the rest decides.
+        pass
+    control = sum(1 for byte in head
+                  if byte < 8 or 14 <= byte < 32)
+    return control > max(8, len(head) // 100)
+
+
+def _decode(raw: bytes) -> str:
+    text = raw.decode("utf-8-sig", errors="replace")
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _clip(text: str, limit: int) -> Tuple[str, bool]:
+    """Clip ``text`` to at most ``limit`` characters, *marker included*.
+
+    The ``…（已截断）`` marker is part of the result, so a clipped string is
+    never longer than ``limit``: callers that subtract the result from a
+    remaining budget cannot be pushed past it by the marker. The newline
+    before the marker is only added when it fits; a limit too small for the
+    whole marker clips the marker itself. Empty is returned only when the
+    budget cannot hold any visible character.
+    """
+    if limit <= 0:
+        return "", bool(text)
+    if len(text) <= limit:
+        return text, False
+    marker = "…（已截断）"
+    # The marker plus the newline that sets it apart is 7 characters: that
+    # whole suffix is what has to fit inside ``limit``.
+    suffix = "\n" + marker
+    if limit > len(suffix):
+        return text[:limit - len(suffix)] + suffix, True
+    if limit >= len(marker):
+        return text[:limit - len(marker)] + marker, True
+    return text[:limit], True
+
+
+def _read_result(path: str, text: str, size_bytes: int,
+                 limit: int) -> FileReadResult:
+    clipped, truncated = _clip(text, limit)
+    return FileReadResult(
+        path=path, content=clipped, total_chars=len(text),
+        line_count=text.count("\n") + (0 if text.endswith("\n") or not text
+                                       else 1),
+        size_bytes=size_bytes, truncated=truncated)
+
+
+__all__ = [
+    "CODE_BINARY_FILE",
+    "CODE_FILE_TOO_LARGE",
+    "CODE_FILE_UNREADABLE",
+    "CODE_IGNORED_PATH",
+    "CODE_INVALID_KEYWORD",
+    "CODE_INVALID_PATH",
+    "CODE_NOT_A_DIRECTORY",
+    "CODE_NOT_A_FILE",
+    "CODE_PATH_NOT_FOUND",
+    "CODE_PATH_OUTSIDE_PROJECT",
+    "CODE_PROJECT_ROOT_UNAVAILABLE",
+    "CODE_SEARCH_BUDGET_EXHAUSTED",
+    "CODE_SYMLINK_REJECTED",
+    "DEFAULT_MAX_FILE_BYTES",
+    "DEFAULT_MAX_SEARCH_BYTES",
+    "DEFAULT_MAX_SEARCH_FILES",
+    "DEFAULT_MAX_SEARCH_HITS",
+    "DEFAULT_MAX_SEARCH_SECONDS",
+    "DEFAULT_MAX_TEXT_CHARS",
+    "DEFINITION_SUFFIXES",
+    "DirEntry",
+    "DirListing",
+    "FILE_ACCESS_VERSION",
+    "FileAccessError",
+    "FileMaterials",
+    "FileReadResult",
+    "MATERIALS_TRUNCATED",
+    "MaterialError",
+    "NO_SEARCH_HITS",
+    "ProjectFileAccess",
+    "SearchHit",
+    "SearchResult",
+    "TEXT_EXTENSIONS",
+]

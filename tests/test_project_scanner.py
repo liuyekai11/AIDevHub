@@ -116,6 +116,197 @@ def test_entry_and_manifest_files_detected_by_name(tmp_path):
 
 
 # ----------------------------------------------------------------------
+# Key files (project configuration before the budget)
+# ----------------------------------------------------------------------
+def _unity_project(root) -> None:
+    """A Unity-shaped project: settings, manifest, and a bulky asset tree."""
+    _write(root / "ProjectSettings" / "ProjectVersion.txt",
+           b"m_EditorVersion: 2022.3.55f1c1\n")
+    _write(root / "ProjectSettings" / "ProjectSettings.asset", b"s" * 200)
+    _write(root / "Packages" / "manifest.json", b'{"dependencies": {}}')
+    for index in range(5):
+        _write(root / "Assets" / "Textures" / f"tex{index}.png", b"p" * 400)
+
+
+def _key_path(result, relative: str) -> str:
+    """The ``key_files`` spelling of ``relative`` (probed by case)."""
+    wanted = relative.lower()
+    matches = [path for path in result.key_files if path == wanted]
+    assert matches, sorted(result.key_files)
+    return matches[0]
+
+
+def test_key_files_collected_when_the_bytes_budget_stops_the_walk(tmp_path):
+    root = tmp_path / "unity"
+    _unity_project(root)
+
+    result = ProjectScanner(
+        budget=ScanBudget(max_total_bytes=1000)).scan(str(root))
+
+    # The walk still reports its truncation ...
+    assert result.truncated is True
+    assert result.budget_hit == "bytes"
+    # ... and the project facts are there anyway. The key-file pass probes
+    # the conventional lower-case path but records the on-disk spelling.
+    assert set(result.manifest_files) == {
+        "ProjectSettings/ProjectVersion.txt",
+        "ProjectSettings/ProjectSettings.asset",
+        "Packages/manifest.json",
+    }
+    version = _key_path(result, "projectsettings/projectversion.txt")
+    assert result.key_files[version]["size"] == 31
+    settings = _key_path(result, "projectsettings/projectsettings.asset")
+    assert result.key_files[settings]["size"] == 200
+    assert result.key_files[settings]["mtime"] > 0
+
+
+def test_key_files_are_counted_once(tmp_path):
+    root = tmp_path / "unity"
+    _unity_project(root)
+    big = "p" * 400
+    total = sum(len(contents) for contents in (
+        b"m_EditorVersion: 2022.3.55f1c1\n",
+        b"s" * 200,
+        b'{"dependencies": {}}',
+        *(big.encode() for _ in range(5)),
+    ))
+
+    result = ProjectScanner().scan(str(root))
+
+    assert result.truncated is False
+    assert result.files_scanned == 8
+    assert result.total_bytes == total
+    assert result.extension_counts[".png"] == 5
+    assert result.manifest_files.count("Packages/manifest.json") == 1
+
+
+def test_key_file_does_not_hide_a_later_manifest(tmp_path):
+    root = tmp_path / "proj"
+    _write(root / "package.json", b"{}")
+    _write(root / "web" / "package.json", b"{}")
+
+    result = ProjectScanner().scan(str(root))
+
+    assert result.files_scanned == 2
+    assert sorted(result.manifest_files) == ["package.json",
+                                             "web/package.json"]
+    assert list(result.key_files) == ["package.json"]
+
+
+def test_root_metadata_file_is_key_even_past_the_budget(tmp_path):
+    root = tmp_path / "unity"
+    _unity_project(root)
+    _write(root / "Assembly-CSharp.csproj", b"<Project/>")
+    _write(root / "notes.md", b"n")
+
+    result = ProjectScanner(
+        budget=ScanBudget(max_total_bytes=100)).scan(str(root))
+
+    # The walk is over before its file loop can help; the key-file pass
+    # collected the root metadata and left the plain files to the walk.
+    assert result.truncated is True
+    _key_path(result, "assembly-csharp.csproj")
+    assert all("notes.md" not in path for path in result.key_files)
+
+
+def test_key_files_placed_in_their_parent_tree_nodes(tmp_path):
+    root = tmp_path / "unity"
+    _unity_project(root)
+
+    tree = ProjectScanner(
+        budget=ScanBudget(max_total_bytes=1000)).scan(str(root)).directory_tree
+
+    assert "manifest.json" in tree["Packages"]["files"]
+    assert "ProjectVersion.txt" in tree["ProjectSettings"]["files"]
+    assert "manifest.json" not in tree["ROOT"]["files"]
+    assert "ProjectVersion.txt" not in tree["ROOT"]["files"]
+
+
+def test_asmdef_below_assets_is_collected_as_an_entry_file(tmp_path):
+    root = tmp_path / "unity"
+    _unity_project(root)
+    _write(root / "Assets" / "Scripts" / "Game.Runtime.asmdef", b"{}")
+
+    result = ProjectScanner(
+        budget=ScanBudget(max_total_bytes=100)).scan(str(root))
+
+    assert "Assets/Scripts/Game.Runtime.asmdef" in result.entry_files
+
+
+# ----------------------------------------------------------------------
+# Code-first pass
+# ----------------------------------------------------------------------
+def test_code_first_pass_keeps_code_when_assets_exhaust_the_bytes(tmp_path):
+    root = tmp_path / "unity"
+    _write(root / "Assets" / "Textures" / "huge.png", b"p" * 5000)
+    for index in range(80):
+        _write(root / "Assets" / "Scripts" / f"s{index}.cs", b"c" * 10)
+
+    result = ProjectScanner(
+        budget=ScanBudget(max_total_bytes=2000)).scan(str(root))
+
+    assert result.truncated is True
+    assert result.budget_hit == "bytes"
+    assert result.code_first is True
+    assert result.code_end_files
+    assert result.category_counts["code"] >= len(result.code_end_files)
+    assert result.to_profile_summary()["code_first"] is True
+
+
+def test_code_first_pass_does_not_run_without_a_budget_stop(tmp_path):
+    root = tmp_path / "proj"
+    for index in range(80):
+        _write(root / "src" / f"s{index}.py", b"c" * 10)
+
+    result = ProjectScanner().scan(str(root))
+
+    assert result.code_first is False
+    assert result.code_end_files == []
+    assert result.category_counts["code"] == 80
+
+
+def test_code_first_pass_never_counts_a_file_twice(tmp_path):
+    root = tmp_path / "unity"
+    _write(root / "Assets" / "Textures" / "huge.png", b"p" * 5000)
+    for index in range(80):
+        _write(root / "Assets" / "Scripts" / f"s{index}.cs", b"c" * 10)
+
+    result = ProjectScanner(
+        budget=ScanBudget(max_total_bytes=2000)).scan(str(root))
+
+    names = result.code_end_files
+    assert len(names) == len(set(name.lower() for name in names))
+    assert result.extension_counts[".cs"] == result.category_counts["code"]
+    assert result.files_scanned == sum(result.category_counts.values())
+
+
+def test_walk_orders_largest_subtree_first(tmp_path):
+    root = tmp_path / "proj"
+    _write(root / "small" / "a.txt", b"a")
+    _write(root / "large" / "b.bin", b"b" * 500)
+    _write(root / "mid" / "c.bin", b"c" * 100)
+
+    result = ProjectScanner(
+        budget=ScanBudget(max_files=1, max_total_bytes=10_000)).scan(str(root))
+
+    assert result.budget_hit == "files"
+    # The first file taken comes from the largest subtree.
+    assert result.directory_tree["ROOT"]["dirs"] == ["large", "mid", "small"]
+
+
+def test_vs_directory_is_ignored(tmp_path):
+    root = tmp_path / "proj"
+    _write(root / "src" / "main.py", b"m")
+    _write(root / ".vs" / "proj" / "index.db", b"x" * 10_000)
+
+    result = ProjectScanner().scan(str(root))
+
+    assert result.files_scanned == 1
+    assert result.category_counts.get("data") is None
+    assert ".vs" in result.ignored_dirs
+
+
+# ----------------------------------------------------------------------
 # Ignore rules
 # ----------------------------------------------------------------------
 def test_default_ignore_dirs_are_skipped(tmp_path):

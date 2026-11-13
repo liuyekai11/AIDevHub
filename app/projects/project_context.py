@@ -331,6 +331,20 @@ class StructureSection:
     entry_files: Tuple[str, ...] = ()
     manifest_files: Tuple[str, ...] = ()
     error_count: int = 0
+    #: Key files the scan took before its budget: path -> ``{"size", "mtime"}``.
+    #: A file's existence is a fact the prompt may rely on; its size is not
+    #: its content, and neither one proves what the file declares.
+    key_files: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    #: Per-category file counts, ``code`` first (the scan's own order).
+    category_coverage: Dict[str, int] = field(default_factory=dict)
+    #: True when the code-first pass ran: the walk's budget stopped it and
+    #: code below the stop was taken from directory listings instead.
+    code_first: Optional[bool] = None
+    #: True only when key files existed and the context budget's structure
+    #: trim dropped them. An empty :attr:`key_files` then means "trimmed
+    #: away", not "the scan collected none"; ``False`` says the scan really
+    #: had no key files (or none were ever dropped).
+    key_files_omitted: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -346,6 +360,11 @@ class StructureSection:
             "entry_files": list(self.entry_files),
             "manifest_files": list(self.manifest_files),
             "error_count": self.error_count,
+            "key_files": {path: dict(info)
+                          for path, info in self.key_files.items()},
+            "category_coverage": dict(self.category_coverage),
+            "code_first": self.code_first,
+            "key_files_omitted": self.key_files_omitted,
         }
 
     @classmethod
@@ -365,6 +384,10 @@ class StructureSection:
             entry_files=_str_tuple(data.get("entry_files")),
             manifest_files=_str_tuple(data.get("manifest_files")),
             error_count=int(data.get("error_count") or 0),
+            key_files=_key_file_dict(data.get("key_files")),
+            category_coverage=_int_dict(data.get("category_coverage")),
+            code_first=_opt_bool(data.get("code_first")),
+            key_files_omitted=data.get("key_files_omitted") is True,
         )
 
 
@@ -573,6 +596,20 @@ def _opt_bool(value: Any) -> Optional[bool]:
     return value if isinstance(value, bool) else None
 
 
+def _compact_ordered(value: Any) -> Dict[str, Any]:
+    """Same mapping, unhashable values kept as null (loadable back).
+
+    A list nested directly under a mapping is dropped by ``_int_dict`` and
+    the friends it feeds, which is right for counts; for ``key_files`` it
+    would make a context unable to load its own JSON.
+    """
+    if not isinstance(value, dict):
+        return {}
+    return {str(key): (None if isinstance(item, (list, tuple))
+                       else json.loads(json.dumps(item, default=str)))
+            for key, item in value.items()}
+
+
 def _str_tuple(value: Any) -> Tuple[str, ...]:
     if not isinstance(value, (list, tuple)):
         return ()
@@ -590,6 +627,26 @@ def _int_dict(value: Any) -> Dict[str, int]:
         return {}
     return {str(key): item for key, item in value.items()
             if isinstance(item, int) and not isinstance(item, bool)}
+
+
+def _key_file_dict(value: Any) -> Dict[str, Dict[str, Any]]:
+    """``{path: {"size": n, "mtime": t}}`` with only well-formed entries."""
+    if not isinstance(value, dict):
+        return {}
+    cleaned: Dict[str, Dict[str, Any]] = {}
+    for path, info in value.items():
+        if not isinstance(path, str) or not isinstance(info, dict):
+            continue
+        size = info.get("size")
+        mtime = info.get("mtime")
+        entry: Dict[str, Any] = {}
+        if isinstance(size, int) and not isinstance(size, bool):
+            entry["size"] = size
+        if isinstance(mtime, (int, float)) and not isinstance(mtime, bool):
+            entry["mtime"] = mtime
+        if entry:
+            cleaned[path] = entry
+    return cleaned
 
 
 def _json_safe(value: Any) -> Any:

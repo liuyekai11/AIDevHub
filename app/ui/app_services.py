@@ -23,6 +23,7 @@ from ..ai.ai_service import AIService
 from ..ai.provider_manager import ProviderState
 from ..core.config import Settings, get_settings
 from ..database import database as db
+from ..projects.assistant import AssistantTurn, ProjectAssistantService
 from ..projects.context_reader import ProjectContextReader
 from ..projects.service import ProjectContextService, ProjectService
 from ..projects.understanding.models import ProjectUnderstandingResult
@@ -52,6 +53,8 @@ class AppServices:
         self.reader = reader or ProjectContextReader(session_factory=factory)
         self.ai_service = ai_service or self._build_ai_service()
         self.understanding_service = ProjectUnderstandingService(
+            ai_service=self.ai_service, reader=self.reader)
+        self.assistant_service = ProjectAssistantService(
             ai_service=self.ai_service, reader=self.reader)
 
     # ------------------------------------------------------------------
@@ -122,6 +125,36 @@ class AppServices:
     def refresh_git(self, project_id: int):
         return self.context_service.refresh_git(project_id)
 
+    def get_profile(self, project_id: int):
+        """The stored profile, or ``None`` when the project has none.
+
+        The scanner owns ``structure_summary`` / ``meta``; ``detected_stack``
+        is written by stack detection. The GUI only displays all three and
+        never writes them.
+        """
+        return self.context_service.get_profile(project_id)
+
+    # User knowledge: written only through these calls, never by a scan.
+    def list_knowledge(self, project_id: int):
+        return self.context_service.list_knowledge(project_id)
+
+    def get_knowledge(self, project_id: int, entry_id: int):
+        return self.context_service.get_knowledge(project_id, entry_id)
+
+    def add_knowledge(self, project_id: int, knowledge_type: str,
+                      title: str, content: str = ""):
+        return self.context_service.create_knowledge(
+            project_id, knowledge_type, title, content)
+
+    def update_knowledge(self, project_id: int, entry_id: int,
+                         knowledge_type: str, title: str, content: str):
+        return self.context_service.update_knowledge(
+            project_id, entry_id, knowledge_type=knowledge_type,
+            title=title, content=content)
+
+    def delete_knowledge(self, project_id: int, entry_id: int) -> None:
+        self.context_service.delete_knowledge(project_id, entry_id)
+
     def read_context(self, project_id: int):
         return self.reader.read(project_id)
 
@@ -129,6 +162,19 @@ class AppServices:
                    model: Optional[str] = None
                    ) -> ProjectUnderstandingResult:
         return self.understanding_service.understand(project_id, model=model)
+
+    def ask(self, project_id: int, question: str, *, history=(),
+            model: Optional[str] = None,
+            file_paths=(), search_keywords=()) -> AssistantTurn:
+        """One assistant turn; history is this session's finished turns.
+
+        ``file_paths`` (project-relative) and ``search_keywords`` attach
+        read-only project materials to this turn (Task F2); empty keeps the
+        F1 behaviour.
+        """
+        return self.assistant_service.ask(
+            project_id, question, history=history, model=model,
+            file_paths=file_paths, search_keywords=search_keywords)
 
 
 __all__ = ["AppServices", "PROVIDER_IDS"]

@@ -20,7 +20,10 @@ from app.projects.context import (
     ScanRunRecord,
 )
 from app.projects.git_analyzer import GitInfo
-from app.projects.understanding.exceptions import UnderstandingProviderError
+from app.projects.understanding.exceptions import (
+    UnderstandingFormatError,
+    UnderstandingProviderError,
+)
 from app.projects.understanding.models import (
     EVIDENCE_DETECTED,
     EVIDENCE_INFERRED,
@@ -392,7 +395,117 @@ def test_exception_code_uses_stable_codes():
     assert view.exception_code(ValueError("boom")) == "ValueError"
 
 
+# ----------------------------------------------------------------------
+# AI assistant (Task F1)
+# ----------------------------------------------------------------------
+def _turn(**overrides):
+    from app.projects.assistant import AssistantTurn
+
+    fields = dict(project_id=1, question="入口在哪？", answer="main.py。",
+                  model="deepseek-chat", provider="deepseek", transport="http",
+                  elapsed_ms=820, context_chars=10979, prompt_chars=11200,
+                  knowledge_entries=2, history_turns=1,
+                  completeness="complete", prompt_tokens=3000,
+                  completion_tokens=60)
+    fields.update(overrides)
+    return AssistantTurn(**fields)
+
+
+def test_chat_transcript_shows_each_turn_with_its_footer():
+    text_value = view.chat_transcript([_turn()])
+    assert "【用户】\n入口在哪？" in text_value
+    assert "【助手】\nmain.py。" in text_value
+    assert "模型 deepseek-chat" in text_value
+    assert "上下文 10979 字符" in text_value
+    assert "耗时 820 ms" in text_value
+    assert "用户知识 2 条" in text_value
+
+
+def test_chat_transcript_handles_empty_answer_and_messages():
+    from app.projects.assistant import AssistantMessage
+
+    assert "【助手】\n—" in view.chat_bubble("助手", "")
+    text_value = view.chat_transcript([AssistantMessage("q", "")])
+    assert "【助手】\n—" in text_value
+    assert "模型" not in text_value  # a message has no footer
+
+
+def test_assistant_error_text_maps_its_own_code():
+    from app.projects.assistant import AssistantEmptyQuestionError
+
+    message = view.assistant_error_text(AssistantEmptyQuestionError())
+    assert "问题不能为空" in message and "empty_question" in message
+
+
+def test_assistant_error_text_reuses_provider_labels():
+    from app.projects.assistant import AssistantProviderFailure
+
+    message = view.assistant_error_text(
+        AssistantProviderFailure(code="rate_limited", model=None))
+    assert "限流" in message and "rate_limited" in message
+
+
+def test_error_text_of_unparseable_answer_is_chinese_not_a_class_name():
+    error = UnderstandingFormatError("answer is not structured JSON")
+    text = view.error_text(error)
+    assert text.startswith("模型返回的内容无法解析为结构化结果")
+    assert "建议：" in text
+    assert text.endswith("UnderstandingFormatError）")
+    assert "not structured JSON" not in text
+
+
+def test_live_git_info_shows_remote_host_and_capture_time():
+    """A fresh analysis is as complete as the stored snapshot view.
+
+    ``GitInfo`` has no ``remote_host`` or ``captured_at``; without mapping
+    them from ``remote_url`` and "now", refreshing Git on the Projects page
+    showed "—" for both where the stored snapshot shows a host and a time.
+    """
+    info = GitInfo(
+        is_repo=True, repository_root=r"D:/x", branch="main",
+        commit_hash="a" * 40, is_detached=False, is_dirty=True,
+        modified_count=3, added_count=0, deleted_count=0,
+        untracked_count=2, ahead=None, behind=None, upstream=None,
+        remote_url="https://user:secret@github.com/owner/repo.git",
+        recent_commits=(), errors=[], git_available=True)
+    values = dict(view.git_values(info))
+    assert values["远端主机"] == "github.com"
+    assert values["采集时间"] != view.EMPTY
+    assert values["改动"] == "修改 3 / 新增 0 / 删除 0 / 未跟踪 2"
+    assert "secret" not in json.dumps(values, ensure_ascii=False)
+
+
 def test_error_text_of_plain_exception_shows_class_name():
     assert "ValueError" in view.error_text(ValueError("secret detail"))
     # The exception text itself never enters the message.
     assert "secret detail" not in view.error_text(ValueError("secret detail"))
+
+
+# ----------------------------------------------------------------------
+# AI assistant attachments (Task F2)
+# ----------------------------------------------------------------------
+def test_turn_footer_shows_attachments_only_when_present():
+    assert "附加文件" not in view.turn_footer(_turn())
+    footer = view.turn_footer(_turn(files_read=2, search_queries=1,
+                                    search_hits=5, materials_truncated=True))
+    assert "附加文件 2 个" in footer
+    assert "搜索 1 组 / 命中 5 处" in footer
+    assert "材料已截断" in footer
+
+
+def test_material_error_text_uses_the_chinese_label_and_code():
+    line = view.material_error_text({"request": "a.py",
+                                     "code": "path_not_found"})
+    assert line.startswith("a.py：")
+    assert "项目中没有这个文件" in line and "path_not_found" in line
+    unknown = view.material_error_text({"request": "b", "code": "odd_code"})
+    assert "odd_code" in unknown
+
+
+def test_material_errors_text_is_empty_without_failures():
+    assert view.material_errors_text(()) == ""
+    text_value = view.material_errors_text(
+        [{"request": "x", "code": "binary_file"},
+         {"request": "y", "code": "no_search_hits"}])
+    assert text_value.count("\n") == 1
+    assert "二进制" in text_value and "没有匹配结果" in text_value
