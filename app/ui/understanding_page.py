@@ -34,18 +34,23 @@ from PySide6.QtWidgets import (
 
 from .app_services import AppServices
 from .background import BackgroundTask
+from .project_state import ProjectState
 from . import presenters as view
 
 
 class UnderstandingPage(QWidget):
     """Choose a project, ask the model, show the structured result."""
 
-    def __init__(self, services: AppServices, parent: Any = None):
+    def __init__(self, services: AppServices, parent: Any = None, *,
+                 state: Optional[ProjectState] = None):
         super().__init__(parent)
         self._services = services
         self._task: Optional[BackgroundTask] = None
+        self._state = state if state is not None else ProjectState(services)
         self._setup_ui()
-        self.refresh_projects()
+        self.refresh_projects(everywhere=state is None)
+        if state is not None:
+            state.changed.connect(self._on_global_project)
 
     # ------------------------------------------------------------------
     def _setup_ui(self) -> None:
@@ -109,6 +114,7 @@ class UnderstandingPage(QWidget):
         layout.addWidget(splitter, 1)
 
         self.btn_run.clicked.connect(self._run_clicked)
+        self.project_box.currentIndexChanged.connect(self._on_choice)
 
     @staticmethod
     def _table(headers) -> QTableWidget:
@@ -134,29 +140,50 @@ class UnderstandingPage(QWidget):
                               QTableWidgetItem(str(cell)))
 
     # ------------------------------------------------------------------
-    def refresh_projects(self) -> None:
-        current = self.project_box.currentData()
-        self.project_box.clear()
+    # Projects (shared state — same rules as the Context page)
+    # ------------------------------------------------------------------
+    def refresh_projects(self, *, everywhere: bool = True) -> None:
+        """Reload the project list, then show it (same rules as Context)."""
+        if everywhere:
+            self._state.refresh()
+        else:
+            self._state.reload()
+        self._render(self._state.current_id)
+        if self._state.error:
+            self.hint.setText(self._state.error)
+
+    def _render(self, project_id: Optional[int]) -> None:
+        box = self.project_box
+        box.blockSignals(True)
         try:
-            projects = self._services.list_projects()
-        except Exception:  # noqa: BLE001 - shown, not raised
-            self.hint.setText("读取项目列表失败，请查看日志。")
-            return
-        for project in projects:
-            self.project_box.addItem(f"{project.id} · {project.name}",
-                                     project.id)
-        if current is not None:
-            index = self.project_box.findData(current)
-            if index >= 0:
-                self.project_box.setCurrentIndex(index)
-            # else: the project is gone; the combo selects its first item.
+            box.clear()
+            for project in self._state.projects:
+                box.addItem(self._state.label(project.id), project.id)
+            if project_id is not None:
+                index = box.findData(project_id)
+                if index >= 0:
+                    box.setCurrentIndex(index)
+        finally:
+            box.blockSignals(False)
+
+    def _on_choice(self, _index: int = -1) -> None:
+        """The user picked a project: tell every other page."""
+        self._state.select(self.project_box.currentData())
+
+    def _on_global_project(self, project_id) -> None:
+        """Another page changed the project: show it here."""
+        self._render(self._state.current_id)
+
+    def _current_project(self) -> Optional[int]:
+        data = self.project_box.currentData()
+        return int(data) if isinstance(data, int) else None
 
     # ------------------------------------------------------------------
     def _run_clicked(self) -> None:
         if self._task is not None and not self._task.finished:
             self.hint.setText("理解任务正在执行，请等待完成。")
             return
-        project_id = self.project_box.currentData()
+        project_id = self._current_project()
         if project_id is None:
             self.hint.setText("没有可理解的项目，请先在“项目”页添加。")
             return

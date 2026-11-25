@@ -29,24 +29,38 @@ from PySide6.QtWidgets import (
 
 from .app_services import AppServices
 from .background import BackgroundTask
+from .project_state import ProjectState
 from . import presenters as view
 
 
 class ModelsPage(QWidget):
-    """Provider state, model list, default model and connectivity check."""
+    """Provider state, model list, default model and connectivity check.
 
-    def __init__(self, services: AppServices, parent: Any = None):
+    UI V2: the provider and model lists are global, but the page still
+    follows the workbench's shared project (``state``) so the header names
+    the project whose questions these models will answer.
+    """
+
+    def __init__(self, services: AppServices, parent: Any = None, *,
+                 state: Optional[ProjectState] = None):
         super().__init__(parent)
         self._services = services
         self._task: Optional[BackgroundTask] = None
+        self._state = state
         self._setup_ui()
         self.refresh()
+        if state is not None:
+            state.changed.connect(self._on_global_project)
+            self._on_global_project(state.current_id)
 
     def _setup_ui(self) -> None:
         layout = QVBoxLayout(self)
 
+        self.project_label = QLabel()
+        self.project_label.setObjectName("Hint")
         self.default_label = QLabel()
         self.key_label = QLabel()
+        layout.addWidget(self.project_label)
         layout.addWidget(self.default_label)
         layout.addWidget(self.key_label)
 
@@ -98,6 +112,16 @@ class ModelsPage(QWidget):
                               QTableWidgetItem(str(cell)))
 
     # ------------------------------------------------------------------
+    def _on_global_project(self, project_id) -> None:
+        if self._state is None:
+            self.project_label.setText("当前项目：未选择")
+        elif self._state.current is None:
+            self.project_label.setText("当前项目：未选择")
+        else:
+            self.project_label.setText(
+                "当前项目：{}（AI 理解与 AI 助手使用该项目）".format(
+                    self._state.label(project_id)))
+
     def refresh(self) -> None:
         try:
             provider_ids = self._services.provider_ids()

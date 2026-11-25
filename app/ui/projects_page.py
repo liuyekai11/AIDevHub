@@ -39,18 +39,30 @@ from PySide6.QtWidgets import (
 from ..projects.adapter_base import TechStack
 from .app_services import AppServices
 from .background import BackgroundTask
+from .project_state import ProjectState
 from . import presenters as view
 
 
 class ProjectsPage(QWidget):
-    """List projects and run the operations each one supports."""
+    """List projects and run the operations each one supports.
 
-    def __init__(self, services: AppServices, parent: Optional[QWidget] = None):
+    UI V2: the project list is the workbench's shared
+    :class:`ProjectState` when the page is built inside the window
+    (``state`` given); then selecting a row here selects that project on
+    every other page too. A page built on its own keeps a private state.
+    """
+
+    def __init__(self, services: AppServices, parent: Optional[QWidget] = None,
+                 *, state: Optional[ProjectState] = None):
         super().__init__(parent)
         self._services = services
         self._task: Optional[BackgroundTask] = None
+        self._state = state if state is not None else ProjectState(services)
+        self._syncing = False
         self._setup_ui()
         self.refresh(report=False)
+        if state is not None:
+            state.changed.connect(self._on_global_project)
 
     # ------------------------------------------------------------------
     # UI
@@ -151,22 +163,56 @@ class ProjectsPage(QWidget):
             self.hint.setText("先在列表中选择一个项目，再执行操作。")
             return
         self.hint.setText(f"已选择项目 {project_id}。")
+        self._publish_selection(project_id)
         self._show_stack(project_id)
         self._show_git(project_id)
         self._show_scans(project_id)
         self._show_profile(project_id)
         self._load_knowledge(project_id)
 
+    def _publish_selection(self, project_id: int) -> None:
+        """A row selected here becomes the shared current project (UI V2)."""
+        if self._syncing:
+            return
+        self._state.select(project_id)
+
+    def _on_global_project(self, project_id) -> None:
+        """Another page changed the project: highlight its row here."""
+        row = self._row_for(project_id)
+        self._syncing = True
+        try:
+            if row is None:
+                self.table.clearSelection()
+            else:
+                self.table.selectRow(row)
+        finally:
+            self._syncing = False
+
+    def _row_for(self, project_id) -> Optional[int]:
+        if project_id is None:
+            return None
+        for row in range(self.table.rowCount()):
+            item = self.table.item(row, 0)
+            if item is not None and item.text() == str(project_id):
+                return row
+        return None
+
     # ------------------------------------------------------------------
     # Rendering helpers
     # ------------------------------------------------------------------
     def _fill(self, table: QTableWidget, rows: List[List[str]]) -> None:
-        table.setRowCount(0)
-        for row in rows:
-            table.insertRow(table.rowCount())
-            for column, cell in enumerate(row):
-                table.setItem(table.rowCount() - 1, column,
-                             QTableWidgetItem(str(cell)))
+        # Clearing the table empties the selection; that is not a choice the
+        # user made, so no page is told about it (UI V2).
+        self._syncing = True
+        try:
+            table.setRowCount(0)
+            for row in rows:
+                table.insertRow(table.rowCount())
+                for column, cell in enumerate(row):
+                    table.setItem(table.rowCount() - 1, column,
+                                  QTableWidgetItem(str(cell)))
+        finally:
+            self._syncing = False
 
     def _fill_kv(self, table: QTableWidget,
                  pairs: List[tuple]) -> None:
@@ -185,7 +231,12 @@ class ProjectsPage(QWidget):
         leaves an empty table and an explicit hint instead of raising out of
         a widget constructor. ``report`` controls whether a modal warning is
         shown; callers that only need the list pass ``report=False``.
+
+        The user's selection is kept when that project is still listed;
+        otherwise the shared state's fallback project is highlighted instead
+        of the table simply going blank.
         """
+        previous = self._selected_id()
         try:
             projects = self._services.list_projects()
         except Exception as error:  # noqa: BLE001 - shown, not raised
@@ -196,6 +247,9 @@ class ProjectsPage(QWidget):
                                     view.error_text(error))
             return
         self._fill(self.table, view.project_rows(projects))
+        row = self._row_for(previous)
+        if row is not None:
+            self.table.selectRow(row)
         self._on_selection()
 
     # ------------------------------------------------------------------

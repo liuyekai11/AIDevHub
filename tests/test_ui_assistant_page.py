@@ -7,6 +7,7 @@ the prompt and the model call are real; only the provider is replaced.
 """
 from __future__ import annotations
 
+import json
 import os
 import time
 
@@ -18,6 +19,7 @@ pytest.importorskip("PySide6")
 from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
 
 from app.core.config import Settings  # noqa: E402
+from app.projects import file_access  # noqa: E402
 from app.projects.assistant import AssistantMessage  # noqa: E402
 from app.ui.app_services import AppServices  # noqa: E402
 from app.ui.assistant_page import AssistantPage  # noqa: E402
@@ -240,11 +242,22 @@ def test_attachments_are_sent_with_the_question(page, app):
     assert "<file_excerpts>" in prompt
     excerpt = prompt[prompt.index("\n<file_excerpts>\n"):
                      prompt.index("\n</file_excerpts>")]
-    # The same file twice is one attachment.
-    assert excerpt.count("<file ") == 1
+    # The same file twice is one attachment: one JSON record carries it.
+    records = [json.loads(line) for line in excerpt.splitlines()
+               if line.startswith("{")]
+    assert len(records) == 1
+    assert records[0]["path"] == "main.py"
     assert "x = 1" in prompt
     text = page.transcript.toPlainText()
-    assert "附加文件 1 个" in text and "搜索 1 组 / 命中 1 处" in text
+    assert "附加文件 1 个" in text
+    if file_access._descriptor_enumeration_supported():
+        assert "搜索 1 组 / 命中 1 处" in text
+    else:
+        # The keyword search is refused (no verified walk on this host):
+        # the excerpt is still attached, the refusal is reported, and no
+        # "1 组" stands in for a search that never ran.
+        assert "搜索 0 组" not in text
+        assert "project_root_unavailable" in page.materials_hint.text()
     assert "附加文件 1 个" in page.hint.text()
 
 

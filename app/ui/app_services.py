@@ -21,8 +21,17 @@ from sqlalchemy.orm import sessionmaker
 
 from ..ai.ai_service import AIService
 from ..ai.provider_manager import ProviderState
-from ..core.config import Settings, get_settings
+from ..core.config import DATA_DIR, Settings, get_settings
 from ..database import database as db
+from ..projects.analysis.service import AnalysisService
+from ..projects.analysis_advisor.models import AnalysisAdvice
+from ..projects.analysis_advisor.service import AnalysisAdvisorService
+from ..projects.file_write import ProjectFileWriter, ProjectWriteError
+from ..projects.modification.models import (
+    ApplyOutcome, CODE_PLAN_NO_DIFF, CODE_PLAN_UNVERIFIED_DIFF,
+    ModificationPlan, ModificationRefusal, UndoOutcome,
+)
+from ..projects.modification.plan import build_plan
 from ..projects.assistant import AssistantTurn, ProjectAssistantService
 from ..projects.context_reader import ProjectContextReader
 from ..projects.service import ProjectContextService, ProjectService
@@ -56,6 +65,19 @@ class AppServices:
             ai_service=self.ai_service, reader=self.reader)
         self.assistant_service = ProjectAssistantService(
             ai_service=self.ai_service, reader=self.reader)
+        # F3-C: the AI advisor over the local analysis. Built lazily per
+        # project by ``advise_code`` (it needs the project's own root), so
+        # no file access happens at assembly time.
+        self.advisor_service = AnalysisAdvisorService(
+            ai_service=self.ai_service, reader=self.reader)
+        # F4-A: the last write this session made, for "undo last change".
+        # Held in memory only (decision 3) and dropped when the app closes.
+        self._last_write: Optional[dict] = None
+        # F4-B2-B: command plans and execution, built once for the window.
+        # The identity/launcher pair is chosen in ``live.build_service``:
+        # SystemIdentity where the host can launch, a refusing probe where
+        # it cannot — plans then answer ``command_launch_unavailable``.
+        self._command_service = None
 
     # ------------------------------------------------------------------
     def _build_ai_service(self) -> AIService:
@@ -103,6 +125,48 @@ class AppServices:
 
     def check_provider(self, provider_id: str = "deepseek"):
         return self.ai_service.check_provider(provider_id)
+
+    # ------------------------------------------------------------------
+    # Command execution (F4-B2-B)
+    # ------------------------------------------------------------------
+    @property
+    def command_service(self):
+        """The window's :class:`CommandRunService`, built on first use.
+
+        Built lazily so the GUI's assembly touches no data directory
+        until a command page is opened. History is persisted under
+        ``data/run_history.json``; plans themselves stay in memory.
+        """
+        if self._command_service is None:
+            from ..projects.command_runs.live import build_service
+            self._command_service = build_service(
+                project_root_for=self._project_root, data_dir=str(DATA_DIR))
+        return self._command_service
+
+    def peek_command_service(self):
+        """The window's command service **without building it** (or None)."""
+        return self._command_service
+
+    def command_gate(self) -> dict:
+        """What this host will do with a command (the status page)."""
+        from ..projects.command_runs.live import describe_gate
+        return describe_gate()
+
+    def run_history(self, limit: int = 50):
+        """Persisted runs of earlier sessions, newest last."""
+        from ..projects.command_runs.history import RunHistoryStore
+        store = RunHistoryStore(str(DATA_DIR / "run_history.json"))
+        return store.load(limit=limit)
+
+    def _project_root(self, project_id: int):
+        """The project's own directory for the command layer."""
+        try:
+            read = self.reader.read(project_id)
+        except Exception:            # noqa: BLE001 - no root, no candidates
+            logger.exception("command project root lookup failed: %s",
+                             project_id)
+            return None
+        return read.context.project.path
 
     # ------------------------------------------------------------------
     # Project operations — each is one existing Service call
@@ -175,6 +239,274 @@ class AppServices:
         return self.assistant_service.ask(
             project_id, question, history=history, model=model,
             file_paths=file_paths, search_keywords=search_keywords)
+
+    # ------------------------------------------------------------------
+    # Code analysis (F3-C) — each is one existing Service call
+    # ------------------------------------------------------------------
+    def advise_code(self, project_id: int, question: str, *,
+                    model: Optional[str] = None, file_paths=(),
+                    symbols=()) -> AnalysisAdvice:
+        """AI modification advice on the named files (F3-C).
+
+        Read-only and display-only: nothing is written to the project,
+        no command runs, nothing is persisted.
+        """
+        return self.advisor_service.advise(
+            project_id, question, model=model, file_paths=file_paths,
+            symbols=symbols)
+
+    def analyze_code(self, project_id: int, *, file_paths=()):
+        """The F3-A structure index of the named files (no AI involved)."""
+        return self._analysis(project_id).index_project(file_paths)
+
+    def locate_code(self, project_id: int, question: str, *, file_paths=()):
+        """F3-B locations for a question over the named files (no AI)."""
+        analyzer = self._analysis(project_id)
+        index = analyzer.index_project(file_paths)
+        return analyzer.locate(index, question)
+
+    def analyze_impact(self, project_id: int, *, file_paths=()):
+        """F3-B impact grade for the named files (no AI)."""
+        analyzer = self._analysis(project_id)
+        index = analyzer.index_project(file_paths)
+        return analyzer.impact(index, list(file_paths))
+
+    def analyze_project(self, project_id: int, question: str, *,
+                        files=(), symbols=()):
+        """One local pass for the code-analysis page (F3-D).
+
+        Returns ``{"index", "locate", "graph", "impact", "texts"}`` for
+        the named ``files``/``symbols`` plus what the ``question`` itself
+        locates. ``texts`` maps each indexed path to the source text the
+        pass read, so the page can quote a line without reading the file
+        itself. Pure local work — no AI call — so the page can show the
+        facts before (and without) the advice request.
+        """
+        analyzer = self._analysis(project_id)
+        index = analyzer.index_project(files)
+        locate = analyzer.locate(index, question) if index.files else None
+        for name in symbols or ():
+            more = analyzer.locate_symbol(index, str(name))
+            locate = _merge_locate(locate, more)
+        graph = analyzer.imports(index) if index.files else None
+        impact = analyzer.impact(index, list(files)) if files else None
+        texts = dict(getattr(analyzer, "texts", None) or {})
+        return {"index": index, "locate": locate, "graph": graph,
+                "impact": impact, "texts": texts}
+
+    # ------------------------------------------------------------------
+    # Code changes (F4-A) — plan, apply, undo
+    # ------------------------------------------------------------------
+    def plan_modification(self, project_id: int, snippet, *,
+                          suggestion_title: str = ""):
+        """Turn one checked ``DiffSnippet`` into a ``ModificationPlan``.
+
+        The file is read through the write layer's own access object, the
+        hunks are re-applied and re-checked locally, and the result is a
+        plan or a ``ModificationRefusal`` — nothing is written and no
+        model is called. The page then shows the complete diff and asks
+        the user to confirm it.
+        """
+        path = str(getattr(snippet, "path", "") or "").strip()
+        if not path:
+            return ModificationRefusal(code=CODE_PLAN_NO_DIFF,
+                                       detail="the snippet names no file")
+        if not getattr(snippet, "verified", False):
+            return ModificationRefusal(
+                code=CODE_PLAN_UNVERIFIED_DIFF, path=path,
+                detail="the diff did not verify against the source")
+        writer = self._writer(project_id)
+        try:
+            parts, display = writer._check_path(path)
+            target = writer._open_target(parts, display)
+        except ProjectWriteError as error:
+            return ModificationRefusal(
+                code=error.code, path=error.path or path,
+                detail="the file cannot be read for modification")
+        try:
+            raw = target.raw
+        finally:
+            os.close(target.descriptor)
+        return build_plan(snippet, text=raw.decode("utf-8-sig"), raw=raw,
+                          max_bytes=writer.max_file_bytes,
+                          suggestion_title=suggestion_title)
+
+    def plan_pasted_modification(self, project_id: int, raw_diff: str,
+                                 files) -> object:
+        """Build a plan from a diff the user pasted (the page's own route).
+
+        The named files are read through F2 (the only read path), the raw
+        text is parsed with the advisor's own snippet parser and checked
+        against what was read, and the plan is built from the target
+        file's current bytes. Nothing is written and no model is called.
+        """
+        from ..projects.analysis_advisor.check import parse_snippet
+        from ..projects.analysis_advisor.models import (
+            FactPack, MISMATCH_DIFF_UNKNOWN_FILE,
+        )
+        read = self.reader.read(project_id)
+        access = self._project_access(read)
+        texts: dict = {}
+        paths = []
+        for name in files or ():
+            try:
+                result = access.read_text(str(name))
+            except Exception:  # noqa: BLE001 - an unreadable file is absent
+                continue
+            texts[result.path] = result.content
+            paths.append(result.path)
+        if not paths:
+            return ModificationRefusal(
+                code=CODE_PLAN_NO_DIFF,
+                detail="the basis files could not be read")
+        pack = FactPack(files=tuple(paths), symbols=(), citations=())
+        snippet = parse_snippet(str(raw_diff), pack, texts)
+        if not snippet.verified and any(
+                item.kind == MISMATCH_DIFF_UNKNOWN_FILE
+                for item in snippet.mismatches):
+            return ModificationRefusal(
+                code=CODE_PLAN_NO_DIFF, path=snippet.path,
+                detail="the diff names a file that was not read")
+        if not snippet.path or snippet.path not in texts:
+            return ModificationRefusal(code=CODE_PLAN_NO_DIFF,
+                                       path=snippet.path,
+                                       detail="the diff names no read file")
+        writer = self._writer(project_id)
+        try:
+            parts, display = writer._check_path(snippet.path)
+            target = writer._open_target(parts, display)
+        except ProjectWriteError as error:
+            return ModificationRefusal(
+                code=error.code, path=error.path or snippet.path,
+                detail="the target file cannot be read")
+        try:
+            raw_bytes = target.raw
+        finally:
+            os.close(target.descriptor)
+        return build_plan(snippet, text=raw_bytes.decode("utf-8-sig"),
+                          raw=raw_bytes, max_bytes=writer.max_file_bytes,
+                          suggestion_title="粘贴的修改建议")
+
+    def apply_modification(self, project_id: int,
+                           plan: ModificationPlan) -> ApplyOutcome:
+        """Write a confirmed plan; the input must be a plan object.
+
+        The write layer re-reads the file and refuses when it no longer
+        hashes to ``plan.sha256_before``; the outcome states what happened.
+        """
+        if not isinstance(plan, ModificationPlan):
+            return ApplyOutcome(path="", code=CODE_PLAN_NO_DIFF)
+        writer = self._writer(project_id)
+        try:
+            result = writer.write_text(
+                plan.path, plan.new_text,
+                expected_sha256=plan.sha256_before, dry_run=False)
+        except ProjectWriteError as error:
+            logger.warning("write_refused: path=%s code=%s",
+                           plan.path, error.code)
+            return ApplyOutcome(path=plan.path, written=False,
+                                sha256_before=plan.sha256_before,
+                                code=error.code)
+        except Exception:            # noqa: BLE001 - reported as a code
+            logger.exception("write failed unexpectedly: path=%s", plan.path)
+            return ApplyOutcome(path=plan.path, written=False,
+                                sha256_before=plan.sha256_before,
+                                code="write_failed")
+        # The audit record: memory plus one log line (decision 3).
+        self._last_write = {
+            "project_id": project_id, "path": result.path,
+            "sha256_after": result.sha256_after, "backup": result.backup,
+        }
+        logger.info("write_applied: project=%s path=%s bytes=%s verified=%s "
+                    "confirmed_by=user", project_id, result.path,
+                    result.written_bytes, result.verified)
+        return ApplyOutcome(
+            path=result.path, written=True, verified=result.verified,
+            sha256_before=result.sha256_before,
+            sha256_after=result.sha256_after,
+            written_bytes=result.written_bytes, undo_available=True)
+
+    def can_undo_last_write(self, project_id: Optional[int] = None) -> bool:
+        last = self._last_write
+        if not last:
+            return False
+        return project_id is None or last["project_id"] == project_id
+
+    def undo_last_write(self, project_id: Optional[int] = None
+                        ) -> UndoOutcome:
+        """Write the last change back, only if nothing touched it since.
+
+        The original text is restored through the same write layer, bound
+        to the last write's ``sha256_after``: if the file has changed since
+        (a later edit of the user's own, say), the undo is refused rather
+        than overwriting that edit.
+        """
+        last = self._last_write
+        if not last or (project_id is not None
+                        and last["project_id"] != project_id):
+            return UndoOutcome(path=last["path"] if last else "",
+                               code="nothing_to_undo",
+                               detail="no write in this session")
+        writer = self._writer(last["project_id"])
+        try:
+            result = writer.write_text(last["path"], last["backup"],
+                                       expected_sha256=last["sha256_after"],
+                                       dry_run=False)
+        except ProjectWriteError as error:
+            return UndoOutcome(path=last["path"], code=error.code)
+        except Exception:            # noqa: BLE001 - stable code out
+            logger.exception("undo failed unexpectedly: path=%s",
+                             last["path"])
+            return UndoOutcome(path=last["path"], code="write_failed")
+        self._last_write = None
+        logger.info("write_undone: project=%s path=%s verified=%s",
+                    last["project_id"], last["path"], result.verified)
+        return UndoOutcome(path=last["path"], undone=True,
+                           verified=result.verified)
+
+    def _writer(self, project_id: int) -> ProjectFileWriter:
+        """A ``ProjectFileWriter`` rooted at the project's own directory."""
+        read = self.reader.read(project_id)
+        return ProjectFileWriter(read.context.project.path,
+                                 project_id=read.project_id)
+
+    def _analysis(self, project_id: int) -> AnalysisService:
+        """An ``AnalysisService`` rooted at the project's own directory."""
+        read = self.reader.read(project_id)
+        return AnalysisService(access=self._project_access(read))
+
+    @staticmethod
+    def _project_access(read):
+        """The F2 access rooted at the project ``read`` described."""
+        from ..projects.file_access import ProjectFileAccess
+        return ProjectFileAccess(read.context.project.path,
+                                 project_id=read.project_id)
+
+
+def _merge_locate(base, more):
+    """Merge a symbol locate into the question's locate result (F3-B shapes).
+
+    The advisor merges the same way for its own pass; neither import the
+    other, so the few lines stay local to each facade.
+    """
+    if more is None or not getattr(more, "candidates", None):
+        return base
+    if base is None:
+        return more
+    for candidate in more.candidates:
+        if not any(item.path == candidate.path and
+                   item.line == candidate.line
+                   for item in base.candidates):
+            base.candidates.append(candidate)
+    for keyword in more.keywords:
+        if keyword not in base.keywords:
+            base.keywords.append(keyword)
+    if not more.complete:
+        base.complete = False
+        for reason in more.incomplete_reasons:
+            if reason not in base.incomplete_reasons:
+                base.incomplete_reasons.append(reason)
+    return base
 
 
 __all__ = ["AppServices", "PROVIDER_IDS"]

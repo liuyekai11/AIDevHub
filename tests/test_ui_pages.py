@@ -44,7 +44,10 @@ from app.ui import background  # noqa: E402
 from app.ui import presenters as view  # noqa: E402
 from app.ui.app_services import AppServices  # noqa: E402
 from app.ui.background import BackgroundTask  # noqa: E402
+from app.ui.analysis_page import AnalysisPage  # noqa: E402
 from app.ui.assistant_page import AssistantPage  # noqa: E402
+from app.ui.changes_page import ChangesPage  # noqa: E402
+from app.ui.commands_page import CommandsPage  # noqa: E402
 from app.ui.context_page import ContextPage  # noqa: E402
 from app.ui.main_window import (  # noqa: E402
     NAV_ITEMS,
@@ -298,20 +301,31 @@ def test_main_window_builds_five_pages_and_one_placeholder(app, fake_services):
     try:
         nav = window.findChild(QListWidget)
         stack = window.findChild(QStackedWidget)
-        assert nav.count() == len(NAV_ITEMS) == 11
-        assert len(window.pages) == 5
+        # F3-D appends the code-analysis page after the GUI-1 rows; F4-A
+        # appends the code-changes page after it; F4-B3-01 appends the
+        # commands page after that.
+        assert nav.count() == len(NAV_ITEMS) == 14
+        assert len(window.pages) == 8
         assert isinstance(window.pages[0], ProjectsPage)
         assert isinstance(window.pages[1], ContextPage)
         assert isinstance(window.pages[2], UnderstandingPage)
         assert isinstance(window.pages[3], AssistantPage)
         assert isinstance(window.pages[4], ModelsPage)
-        assert stack.count() == 6  # five pages + one shared placeholder
+        assert isinstance(window.pages[5], AnalysisPage)
+        assert isinstance(window.pages[6], ChangesPage)
+        assert isinstance(window.pages[7], CommandsPage)
+        assert stack.count() == 9  # eight pages + one shared placeholder
 
         labels = [nav.item(row).text() for row in range(nav.count())]
         assert all("后续功能" in labels[row] for row in range(5, 11))
+        assert labels[11] == "代码分析 Code Analysis"
+        assert labels[12] == "代码修改 Code Changes"
+        assert labels[13] == "命令执行 Commands"
 
-        # Switching rows switches pages.
-        expected = [0, 1, 2, 3, 4, 5, 5, 5, 5, 5, 5]
+        # Switching rows switches pages. UI V2 keeps the three-column layout
+        # but the assistant is a permanent right panel, so its row (3) only
+        # focuses it and leaves the workspace where it was.
+        expected = [0, 1, 2, 2, 4, 5, 5, 5, 5, 5, 5, 6, 7, 8]
         for row, index in enumerate(expected):
             nav.setCurrentRow(row)
             assert stack.currentIndex() == index, f"row {row}"
@@ -379,8 +393,8 @@ def test_navigation_refresh_keeps_the_selected_project(app, fake_services,
         assert _combo_ids(page) == [first.id, second.id]
         page.project_box.setCurrentIndex(page.project_box.findData(second.id))
 
-        window.nav.setCurrentRow(3)
-        window.nav.setCurrentRow(1)
+        window.nav.setCurrentRow(3)            # AI Assistant: right panel
+        assert window.work_area.currentWidget() is page
         assert page.project_box.currentData() == second.id
     finally:
         window.close()
@@ -396,8 +410,9 @@ def test_refresh_falls_back_when_selected_project_is_gone(app, fake_services,
     try:
         page.project_box.setCurrentIndex(page.project_box.findData(second.id))
         assert page.project_box.currentData() == second.id
-        # Simulate the selected project no longer being listed.
-        page._services = _ServicesView(services, [first])
+        # Simulate the selected project no longer being listed. UI V2 moved
+        # the project list into the shared state a page holds.
+        page._state._services = _ServicesView(services, [first])
         page.refresh_projects()
         assert _combo_ids(page) == [first.id]
         assert page.project_box.currentData() == first.id
@@ -414,7 +429,7 @@ def test_refresh_with_read_failure_does_not_raise(app, fake_services):
             raise RuntimeError("database is locked")
 
     try:
-        page._services = _Broken()
+        page._state._services = _Broken()
         page.refresh_projects()
         assert page.project_box.count() == 0
         assert "读取项目列表失败" in page.hint.text()

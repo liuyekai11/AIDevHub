@@ -24,6 +24,27 @@ between the check and the open. Every read therefore opens the file first
 and then re-checks *the object it opened* — its type, its attributes, and
 whether its identity is still the path's — and reads through that handle.
 
+A full-path ``lstat`` is not proof on unix: a directory in the middle of
+the path can be swapped for a symbolic link after the check, and then both
+the open and the ``lstat`` land outside the project, agreeing with each
+other. On unix, therefore, the path is never opened by name: the project
+root is opened once, and every component is opened relative to the
+directory descriptor of its parent (``openat`` / ``dir_fd``) with
+``O_NOFOLLOW``, so a component that turns out to be a link fails the open
+itself. Listings and searches walk the same way: a directory is descended
+only through a descriptor, and the files inside are named only as entries
+of that descriptor. The files read are those descriptor-relative opens.
+Windows has no descriptor-relative open and cannot enumerate a directory
+*descriptor* at all: it verifies the handle it opens with
+:func:`_handle_final_path`, which proves reads, but a listing or a walk
+needs the directory's contents *from that descriptor*, and enumerating by
+name can be re-pointed at an outside junction for exactly the enumeration
+and restored before any check. So listing and search refuse on Windows
+with ``project_root_unavailable`` rather than return entries they cannot
+attribute; reads keep their verified handle. On any platform where the descriptor-relative calls
+do not exist the access fails closed the same way — it never falls back to
+an ordinary, unproven path.
+
 Nothing is written, cached to disk, or kept between calls; the object is
 stateless.
 
@@ -45,7 +66,7 @@ from typing import Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 from ..core.paths import case_insensitive_fs, normalise_project_path
 from .scanner import CODE_EXTENSIONS, DEFAULT_IGNORE_DIRS
 
-FILE_ACCESS_VERSION = "1.0"
+FILE_ACCESS_VERSION = "1.1"
 
 #: Single-file read ceiling. A source file above it is refused by
 #: :meth:`ProjectFileAccess.read_text`, not silently cut: the caller is told
@@ -204,6 +225,11 @@ class SearchResult:
     elapsed_ms: int = 0
     truncated: bool = False
     truncated_reason: Optional[str] = None
+    #: Whether the walk itself was refused (no verified directory
+    #: enumeration on this platform). ``to_dict`` keeps its existing shape;
+    #: this is for the callers that must not read the empty result as
+    #: "no matches".
+    walk_refused: bool = False
 
     @property
     def hit_count(self) -> int:
@@ -368,6 +394,22 @@ class ProjectFileAccess:
         self._root = Path(normalise_project_path(raw))
         self._root_lower = self._root.as_posix().lower()
         self._case_insensitive = case_insensitive_fs(self._root)
+        # The root's identity and its fully resolved name, pinned at
+        # construction. The resolved path is a name; a parent of the root
+        # replaced by a junction or symlink makes that name lead somewhere
+        # else. Windows reuses inode numbers (a new directory can report the
+        # old one), so the device/inode is checked *and* the name is
+        # re-resolved with every link followed: both must still name the
+        # directory built on (see :meth:`root_available`).
+        try:
+            self._root_identity: Optional[Tuple[int, int]] = _identity_of(
+                self._root)
+        except OSError:
+            self._root_identity = None
+        try:
+            self._root_real = Path(os.path.realpath(str(self._root)))
+        except OSError:
+            self._root_real = self._root
         self.max_file_bytes = max(0, int(max_file_bytes))
         self.max_text_chars = max(0, int(max_text_chars))
         self.max_search_files = max(0, int(max_search_files))
@@ -376,6 +418,14 @@ class ProjectFileAccess:
         self.max_search_seconds = max(0.0, float(max_search_seconds))
         self.max_definition_files = max(0, int(max_definition_files))
         self._walk_timed_out = False
+        #: Whether the last walk could not enumerate its root safely, so
+        #: the search refuses instead of reporting an empty result.
+        self._walk_refused = False
+        #: Whether this host can open a path component relative to a
+        #: directory descriptor, which is what makes the unix traversal race
+        #: free. False means every read and walk is refused, never that the
+        #: plain path is used instead.
+        self._anchored = _descriptor_relative_supported()
         self._ignore = {name.lower() for name in ignore_dirs}
         self._text_suffixes = frozenset(ext.lower() for ext in text_extensions)
         self._clock = clock or time.monotonic
@@ -388,14 +438,58 @@ class ProjectFileAccess:
         return self._root
 
     def root_available(self) -> bool:
+        """Whether the root is still the directory it was built on.
+
+        The name must be a directory, not a link itself, and it must still
+        be the object pinned at construction — by device/inode *and* by
+        fully resolving the name again: a parent replaced by a junction or
+        symlink makes the name resolve somewhere else, and on Windows a
+        fresh directory can even reuse the old inode number, so neither
+        check alone is trusted. Anything that cannot be read is "not the
+        same": the refusal a lost root already gets.
+        """
         try:
-            return self._root.is_dir() and not _is_link(self._root)
+            if not self._root.is_dir() or _is_link(self._root):
+                return False
+            current = _identity_of(self._root)
         except OSError:
             return False
+        if self._root_identity is None or current != self._root_identity:
+            return False
+        try:
+            resolved = Path(os.path.realpath(str(self._root)))
+        except OSError:
+            return False
+        return _same_real_path(resolved, self._root_real) and \
+            not _parent_traverses_a_link(self._root)
 
     # ------------------------------------------------------------------
     # Path safety
     # ------------------------------------------------------------------
+    def _can_traverse(self) -> bool:
+        """Whether this host's calls allow the race-free traversal.
+
+        Read at call time, not kept from construction: it describes what
+        the platform provides right now, and every call on a platform
+        without it is refused for its own path rather than silently opened
+        by name. Opens and reads need the descriptor-relative calls only;
+        the walk asks for more (see :meth:`_can_enumerate`).
+        """
+        return _descriptor_relative_supported()
+
+    def _can_enumerate(self) -> bool:
+        """Whether a directory descriptor can be enumerated, as a walk needs.
+
+        Windows has no ``os.scandir(fd)``: a directory can be opened and
+        proven by handle there, but its contents cannot be read through
+        that handle. A walk that descended by name instead could be pointed
+        at an outside junction for exactly the enumeration and restored
+        before any check, so it is refused whole — the search and the
+        definition lookup report ``project_root_unavailable`` rather than
+        return entries they cannot attribute.
+        """
+        return self._can_traverse() and _descriptor_enumeration_supported()
+
     def resolve(self, relative: str) -> Path:
         """The real path of ``relative`` inside the project, or raise.
 
@@ -523,23 +617,8 @@ class ProjectFileAccess:
             max_chars))
         real = self.resolve(relative)
         display = self.relative_of(real)
-        try:
-            stats = real.lstat()
-        except OSError as error:
-            raise FileAccessError("file cannot be inspected",
-                                  code=CODE_FILE_UNREADABLE,
-                                  path=display) from error
-        if not stat_module.S_ISREG(stats.st_mode):
-            raise FileAccessError("not a regular file", code=CODE_NOT_A_FILE,
-                                  path=display)
-        size = int(stats.st_size)
-        if size > self.max_file_bytes:
-            raise FileAccessError(
-                f"file is larger than {self.max_file_bytes} bytes",
-                code=CODE_FILE_TOO_LARGE, path=display)
-        # ``_read_bytes`` re-checks the object it opened: that one, not the
-        # one inspected above, is what gets read.
-        raw, size = self._read_bytes(real, display)
+        parts = [part for part in display.split("/") if part]
+        raw, size = self._read_bytes(real, display, parts)
         if _looks_binary(raw):
             raise FileAccessError("file is binary", code=CODE_BINARY_FILE,
                                   path=display)
@@ -547,35 +626,81 @@ class ProjectFileAccess:
         return _read_result(display, text, size, limit)
 
     def list_dir(self, relative: str = "") -> DirListing:
-        """The regular children of one directory (one level)."""
+        """The regular children of one directory (one level).
+
+        Needs a directory the kernel can *enumerate by descriptor*
+        (:func:`_descriptor_enumeration_supported`), not just open. A
+        listing is the directory's contents, so it can only be attributed
+        to a proven directory if it is taken from that directory's own
+        descriptor. On Windows no such enumeration exists: the name can be
+        pointed at an outside junction for exactly the listing and
+        restored before any check that follows, and a post-hoc identity
+        comparison is then made against the restored directory and passes.
+        The listing is therefore refused whole there
+        (``project_root_unavailable``) — a refusal, not a claim of
+        protection.
+        """
         real = self.resolve(relative) if relative else self._root_checked()
         display = self.relative_of(real) if real != self._root else ""
-        if not real.is_dir():
-            raise FileAccessError("not a directory",
-                                  code=CODE_NOT_A_DIRECTORY, path=display)
-        entries: List[DirEntry] = []
-        ignored: List[str] = []
+        if not self._can_enumerate():
+            if not self._can_traverse():
+                message = ("this platform cannot list project paths safely"
+                           if os.name != "nt" else
+                           "a directory listing cannot be enumerated by "
+                           "handle on this platform")
+            else:
+                message = ("this platform cannot enumerate a directory "
+                           "descriptor safely")
+            raise FileAccessError(message,
+                                  code=CODE_PROJECT_ROOT_UNAVAILABLE,
+                                  path=display)
+        handle = _RootHandle(self._root, self._root_identity)
         try:
-            with os.scandir(real) as scanned:
-                for entry in scanned:
-                    try:
-                        if _entry_is_link(entry):
-                            continue
-                        if entry.is_dir(follow_symlinks=False):
-                            if entry.name.lower() in self._ignore:
-                                ignored.append(entry.name)
-                                continue
-                            entries.append(DirEntry(entry.name, True))
-                        elif entry.is_file(follow_symlinks=False):
-                            entries.append(DirEntry(
-                                entry.name, False,
-                                int(entry.stat(follow_symlinks=False).st_size)))
-                    except OSError:
-                        continue
+            with handle.listdir(*[part for part in display.split("/")
+                                  if part]) as scanned:
+                return self._listing(display, scanned)
+        except NotADirectoryError as error:
+            raise FileAccessError("not a directory",
+                                  code=CODE_NOT_A_DIRECTORY,
+                                  path=display) from error
+        except _ComponentLink as error:
+            raise FileAccessError("links are not followed",
+                                  code=CODE_SYMLINK_REJECTED,
+                                  path=display) from error
+        except FileNotFoundError as error:
+            raise FileAccessError("path does not exist",
+                                  code=CODE_PATH_NOT_FOUND,
+                                  path=display) from error
+        except FileAccessError:
+            raise
         except OSError as error:
             raise FileAccessError("directory cannot be listed",
                                   code=CODE_FILE_UNREADABLE,
                                   path=display) from error
+        finally:
+            handle.close()
+
+    def _listing(self, display: str, scanned: "os.ScandirIterator"
+                 ) -> DirListing:
+        """The regular, link-free children of one already-opened directory."""
+        entries: List[DirEntry] = []
+        ignored: List[str] = []
+        with scanned:
+            for entry in scanned:
+                try:
+                    if _entry_is_link(entry):
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        if entry.name.lower() in self._ignore:
+                            ignored.append(entry.name)
+                            continue
+                        entries.append(DirEntry(entry.name, True))
+                    elif entry.is_file(follow_symlinks=False):
+                        entries.append(DirEntry(
+                            entry.name, False,
+                            int(entry.stat(follow_symlinks=False).st_size)))
+                except OSError:
+                    continue
         entries.sort(key=lambda item: (not item.is_directory,
                                        item.name.lower(), item.name))
         return DirListing(display, tuple(entries), tuple(sorted(ignored)))
@@ -586,8 +711,103 @@ class ProjectFileAccess:
                                   code=CODE_PROJECT_ROOT_UNAVAILABLE)
         return self._root
 
-    def _read_bytes(self, real: Path, display: str) -> Tuple[bytes, int]:
-        """Open ``real`` and read it, returning ``(bytes, size)``.
+    def _read_bytes(self, real: Path, display: str,
+                    parts: Optional[Sequence[str]] = None) -> Tuple[bytes, int]:
+        """Open and read the file at ``real``, returning ``(bytes, size)``.
+
+        ``parts`` names the file below the project root; given, the file is
+        opened by walking from the root's descriptor (a host that cannot do
+        that is refused before anything is opened). Without it the path is
+        opened by name and :meth:`_verify_opened` checks the handle. In both
+        cases the check runs on the object that is then read.
+        """
+        if self._can_traverse():
+            if parts is None:
+                raise FileAccessError("path is empty", code=CODE_INVALID_PATH,
+                                      path=display)
+            return self._read_anchored(display, parts)
+        if os.name == "nt":
+            # No descriptor-relative open on Windows; the handle itself is
+            # verified instead (see _verify_opened).
+            if real.is_dir():
+                raise FileAccessError("not a regular file",
+                                      code=CODE_NOT_A_FILE, path=display)
+            return self._read_by_path(real, display)
+        raise FileAccessError(
+            "this platform cannot read project paths safely",
+            code=CODE_PROJECT_ROOT_UNAVAILABLE, path=display)
+
+    def _size_check(self, size: int, display: str) -> int:
+        if size > self.max_file_bytes:
+            raise FileAccessError(
+                f"file is larger than {self.max_file_bytes} bytes",
+                code=CODE_FILE_TOO_LARGE, path=display)
+        return size
+
+    def _read_anchored(self, display: str, parts: Sequence[str]
+                       ) -> Tuple[bytes, int]:
+        """Read the file opened through the project root's descriptor.
+
+        No part of the path is resolved by name-globally: every directory
+        component and the file itself were opened relative to the parent
+        directory's descriptor with ``O_NOFOLLOW``. An intermediate
+        directory replaced by a link after the path checks cannot be reached
+        here — its open fails as a link — and the object read is the one
+        that came back from the kernel, a regular, link-free file.
+        """
+        if not parts:
+            raise FileAccessError("path is empty", code=CODE_INVALID_PATH,
+                                  path=display)
+        handle = _RootHandle(self._root, self._root_identity)
+        try:
+            descriptor = handle.file(*parts)
+        except _ComponentLink as error:
+            raise FileAccessError("links are not read",
+                                  code=CODE_SYMLINK_REJECTED,
+                                  path=display) from error
+        except NotADirectoryError as error:
+            raise FileAccessError("path component is not a directory",
+                                  code=CODE_NOT_A_FILE, path=display) from error
+        except IsADirectoryError as error:
+            raise FileAccessError("not a regular file",
+                                  code=CODE_NOT_A_FILE, path=display) from error
+        except FileNotFoundError as error:
+            raise FileAccessError("path does not exist",
+                                  code=CODE_PATH_NOT_FOUND,
+                                  path=display) from error
+        except OSError as error:
+            raise FileAccessError("file cannot be read",
+                                  code=CODE_FILE_UNREADABLE,
+                                  path=display) from error
+        finally:
+            handle.close()
+        opened = None
+        try:
+            opened = os.fdopen(descriptor, "rb")
+            size = self._size_check(int(os.fstat(opened.fileno()).st_size),
+                                    display)
+            return opened.read(self.max_file_bytes + 1), size
+        except OSError as error:
+            raise FileAccessError("file cannot be read",
+                                  code=CODE_FILE_UNREADABLE,
+                                  path=display) from error
+        finally:
+            # fdopen did not receive the descriptor if it raised: only the
+            # file object it returned closes what the traversal opened.
+            if opened is not None:
+                opened.close()
+            else:
+                try:
+                    os.close(descriptor)
+                except OSError:
+                    pass
+
+    def _read_by_path(self, real: Path, display: str) -> Tuple[bytes, int]:
+        """Read on a host whose handle can be verified by the kernel.
+
+        Used on Windows, where a directory handle can be named by the kernel
+        (``GetFinalPathNameByHandleW``), and as the generic route when no
+        component list is supplied.
 
         The object is checked *after* it is opened, not only by path: the
         opened handle's identity (``fstat``) must match ``real``'s current
@@ -619,10 +839,7 @@ class ProjectFileAccess:
                 opened = os.fstat(handle.fileno())
                 size = self._verify_opened(real, handle.fileno(), opened,
                                            display)
-                if size > self.max_file_bytes:
-                    raise FileAccessError(
-                        f"file is larger than {self.max_file_bytes} bytes",
-                        code=CODE_FILE_TOO_LARGE, path=display)
+                size = self._size_check(size, display)
                 return handle.read(self.max_file_bytes + 1), size
         except FileAccessError:
             raise
@@ -640,25 +857,32 @@ class ProjectFileAccess:
         asked for its final path on Windows, is the object that will be
         read.
         """
-        try:
-            current = os.lstat(real)
-        except OSError as error:
-            raise FileAccessError(
-                "file was replaced while it was being opened",
-                code=CODE_SYMLINK_REJECTED, path=display) from error
-        # The checks on what was opened come first: a path that is now a
-        # link fails because of the link, not because its target differs.
-        if _is_handle_reparse_point(current) \
-                or stat_module.S_ISLNK(current.st_mode):
-            raise FileAccessError("links are not read",
-                                  code=CODE_SYMLINK_REJECTED, path=display)
+        current = None
+        if _host_identity_verifiable():
+            # The name is looked up again only where it can prove something
+            # about the handle: on Windows, inside ``\??\``, a file-name
+            # lookup follows every intermediate junction, so the final
+            # path of the handle is what says where the read really goes.
+            try:
+                current = os.lstat(real)
+            except OSError as error:
+                raise FileAccessError(
+                    "file was replaced while it was being opened",
+                    code=CODE_SYMLINK_REJECTED, path=display) from error
+            # The checks on what was opened come first: a path that is now a
+            # link fails because of the link, not because its target differs.
+            if _is_handle_reparse_point(current) \
+                    or stat_module.S_ISLNK(current.st_mode):
+                raise FileAccessError("links are not read",
+                                      code=CODE_SYMLINK_REJECTED,
+                                      path=display)
         if not stat_module.S_ISREG(opened.st_mode):
             raise FileAccessError("not a regular file",
                                   code=CODE_SYMLINK_REJECTED, path=display)
         if _is_handle_reparse_point(opened):
             raise FileAccessError("links are not read",
                                   code=CODE_SYMLINK_REJECTED, path=display)
-        if not _same_identity(opened, current):
+        if current is not None and not _same_identity(opened, current):
             raise FileAccessError(
                 "file was replaced while it was being opened",
                 code=CODE_SYMLINK_REJECTED, path=display)
@@ -668,11 +892,10 @@ class ProjectFileAccess:
                                   code=CODE_SYMLINK_REJECTED, path=display)
         if final is None:
             # The kernel could not name the handle, so the containment of
-            # the object actually opened is unproven. The unix identity
-            # check above is not weakened on unix; on Windows (where a
-            # hash-based inode alone cannot tell a file from the same file
-            # reached through a junction for certain) an unnamed handle is
-            # refused.
+            # the object actually opened is unproven. Without a name the
+            # only evidence of where a handle leads would be a path lookup
+            # made after opening, which an intermediate directory can point
+            # elsewhere by then; that is not accepted.
             if os.name == "nt":
                 raise FileAccessError(
                     "file was replaced while it was being opened",
@@ -824,7 +1047,7 @@ class ProjectFileAccess:
                     skipped += 1
                     continue
                 try:
-                    size = int(real.lstat().st_size)
+                    size = int(self._candidate_size(relative))
                 except OSError:
                     skipped += 1
                     continue
@@ -835,7 +1058,10 @@ class ProjectFileAccess:
                     reason = "bytes"
                     break
                 try:
-                    raw, size = self._read_bytes(real, relative)
+                    raw, size = self._read_bytes(
+                        real, relative,
+                        [part for part in relative.split("/") if part])
+                    bytes_read += len(raw)
                 except FileAccessError:
                     skipped += 1
                     continue
@@ -843,7 +1069,6 @@ class ProjectFileAccess:
                     skipped += 1
                     continue
                 files += 1
-                bytes_read += len(raw)
                 text = _decode(raw)
                 if max_chars is not None:
                     text = _clip(text, max(0, int(max_chars)))[0]
@@ -857,11 +1082,40 @@ class ProjectFileAccess:
             walk.close()
 
         elapsed_ms = int(self._elapsed(started) * 1000)
+        if self._walk_refused and reason is None and not hits:
+            # The walk could only skip: reporting a complete, empty result
+            # would read as "no matches", which was never proven. The
+            # result says it did not finish and why.
+            reason = "walk_unavailable"
         return SearchResult(
             query=query, hits=tuple(hits), files_searched=files,
             files_skipped=skipped, bytes_read=bytes_read,
             elapsed_ms=elapsed_ms, truncated=reason is not None,
-            truncated_reason=reason)
+            truncated_reason=reason,
+            walk_refused=self._walk_refused and not files and not hits)
+
+    def _candidate_size(self, relative: str) -> int:
+        """Size of a candidate file, read from its descriptor.
+
+        Where the platform allows it, opening the file is how its size is
+        learned — the same link-free, descriptor-relative open the read
+        uses; a descriptor cannot be swapped between this call and the read
+        that follows (the read opens its own, and verifies it). On Windows
+        the name is stat'ed and the size is enforced again on the handle.
+        """
+        if not self._can_traverse():
+            return int(os.lstat(self._root.joinpath(*relative.split("/")))
+                       .st_size)
+        handle = _RootHandle(self._root, self._root_identity)
+        try:
+            descriptor = handle.file(*[part for part in relative.split("/")
+                                       if part])
+        finally:
+            handle.close()
+        try:
+            return int(os.fstat(descriptor).st_size)
+        finally:
+            os.close(descriptor)
 
     def _match_lines(self, text: str, relative: str, query: str, needle: str,
                      case_sensitive: bool, hits: List[SearchHit],
@@ -974,6 +1228,14 @@ class ProjectFileAccess:
             except FileAccessError as error:
                 errors.append(MaterialError(keyword, error.code))
                 continue
+            if result.walk_refused:
+                # An empty search on a platform that cannot walk is not
+                # "no hits": it is the same stable refusal a read by path
+                # gets, recorded per request.
+                errors.append(MaterialError(keyword,
+                                            CODE_PROJECT_ROOT_UNAVAILABLE))
+                truncated = True
+                continue
             if result.truncated:
                 truncated = True
             if not result.hits:
@@ -996,16 +1258,32 @@ class ProjectFileAccess:
         being enumerated, and inside the ordering that follows (a bounded
         chunked sort whose key checks the clock while it runs), so a huge
         directory cannot overrun the budget while its entries are being
-        collected, ordered or yielded.
+        collected, ordered or yielded. Descending is by relative path only
+        (:meth:`_entries`); the path yielded with a file is a name, and a
+        read of it goes through the root's descriptor, not through that
+        name (see :meth:`_read_bytes`).
 
         A walk that stops on time sets :attr:`_walk_timed_out`; the search
         reads it once the walk ends so a budget crossed *inside* the walk
-        is reported as ``time`` instead of looking like a finished walk.
+        is reported as ``time`` instead of looking like a finished walk. A
+        platform with no verified way to enumerate a directory yields
+        nothing: the walk is refused up front (:meth:`_can_enumerate`) and
+        the search reports a truncated walk rather than an empty project.
+        Windows is such a platform: a file read is proven by its handle,
+        but no directory there can be enumerated from a proven descriptor.
         """
         self._walk_timed_out = False
+        self._walk_refused = False
+        if not self._can_enumerate():
+            # Every directory below would be refused by :meth:`_entries`,
+            # and the root has nowhere else to go: there is no verified
+            # way to enumerate a project on this platform, so the walk
+            # yields nothing and says it was refused rather than finished.
+            # Windows reaches this on every search (no ``scandir(fd)``).
+            self._walk_refused = True
+            return
         deadline = started + self.max_search_seconds
-        root = self._root
-        stack: List[Path] = [root]
+        stack: List[Path] = [Path()]
         while stack:
             if self._clock() >= deadline:
                 self._walk_timed_out = True
@@ -1018,12 +1296,24 @@ class ProjectFileAccess:
                 return
             files: List[Tuple[str, Path]] = []
             directories: List[Path] = []
+            directory_real = self._root / directory
             # The directory is enumerated lazily — never materialised into
             # one list first — and the clock is checked while the entries
             # stream past, so a directory of any size stays inside the
             # budget instead of blowing past it in one scandir() call.
             try:
-                with os.scandir(directory) as scanned:
+                entries = self._entries(directory)
+            except FileAccessError:
+                # A directory that cannot be enumerated safely (a walk on
+                # Windows has no verified route at all) is not entered:
+                # the walk carries on elsewhere, and nothing below it is
+                # ever reached. At the root there is nowhere else to go,
+                # so the caller reports the search as refused.
+                if not directory.parts:
+                    self._walk_refused = True
+                continue
+            try:
+                with entries as scanned:
                     for index, entry in enumerate(scanned):
                         if index % 64 == 0 and self._clock() >= deadline:
                             self._walk_timed_out = True
@@ -1033,12 +1323,18 @@ class ProjectFileAccess:
                                 continue
                             if entry.is_dir(follow_symlinks=False):
                                 if entry.name.lower() not in self._ignore:
-                                    directories.append(Path(entry.path))
+                                    directories.append(directory / entry.name)
                             elif entry.is_file(follow_symlinks=False):
-                                files.append((self.relative_of(Path(entry.path)),
-                                              Path(entry.path)))
+                                relative = (directory / entry.name).as_posix()
+                                files.append((relative, directory_real
+                                              / entry.name))
                         except OSError:
                             continue
+            except FileAccessError:
+                # A directory that cannot be proven inside the root is
+                # skipped, never enumerated by name: the walk carries on
+                # elsewhere, and nothing below it is ever reached.
+                continue
             except OSError:
                 continue
             # The directory is only ordered once it is fully enumerated;
@@ -1053,6 +1349,41 @@ class ProjectFileAccess:
             if ordered_directories is None:
                 return
             stack.extend(reversed(ordered_directories))
+
+    def _entries(self, directory: Path) -> "__enter__":
+        """An iterator of ``directory``'s entries, opened safely.
+
+        ``directory`` is the project-relative path (``Path()`` for the
+        root). On a host that can enumerate a directory descriptor the
+        directory is descended from the root's descriptor and its
+        descriptor is scanned, so the entries describe exactly the
+        directory reached. Everywhere else the enumeration is refused
+        rather than taken from a name that could have been pointed
+        elsewhere — on a host with no descriptor-relative calls at all, and
+        on Windows, where a directory's handle can be proven but not
+        enumerated (see :func:`_verified_directory_entries`). The walk
+        refuses before reaching this (see :meth:`_can_enumerate`); the
+        refusal is repeated here so no other caller can enter it.
+        """
+        parts = [part for part in directory.as_posix().split("/")
+                 if part and part != "."]
+        if not self._can_enumerate():
+            if os.name != "nt":
+                raise FileAccessError(
+                    "this platform cannot walk project paths safely",
+                    code=CODE_PROJECT_ROOT_UNAVAILABLE)
+            return _verified_directory_entries(
+                self._root, self._root.joinpath(*parts),
+                self._case_insensitive)
+        handle = _RootHandle(self._root, self._root_identity)
+        try:
+            scanned = handle.listdir(*parts)
+        except BaseException:
+            handle.close()
+            raise
+        # The listing was opened from an independent root descriptor of its
+        # own; nothing about it needs that descriptor kept open.
+        return _guarded_entries(scanned, handle)
 
     def _ordered(self, values: List, *, lazy_key: bool,
                  deadline: float) -> Optional[List]:
@@ -1169,6 +1500,305 @@ class ProjectFileAccess:
 _FILE_NAME_NORMALIZED = 0x0             # GetFinalPathNameByHandleW flag
 _VOLUME_NAME_DOS = 0x0
 _ATTR_REPARSE_POINT = 0x400            # FILE_ATTRIBUTE_REPARSE_POINT
+#: ``OSError.winerror`` for a name that would have to follow a link
+#: (ERROR_CANT_RESOLVE_FILENAME, what ``O_NOFOLLOW`` answers with there).
+_WINERROR_CANT_RESOLVE_FILENAME = 1921
+class _ComponentLink(Exception):
+    """A path component turned out to be a link while it was being opened."""
+
+
+class _RootHandle:
+    """The project root, held by descriptor for one traversal.
+
+    ``descriptor`` is ``None`` on a host that cannot open a path relative to
+    a directory descriptor: nothing relative to it can be trusted there, so
+    any use of the handle fails closed (see :func:`_descriptor_relative_supported`).
+    On Windows ``_read_bytes`` opens and verifies by path instead; the
+    handle is API-compatible there but never used for an open.
+    """
+
+    def __init__(self, root: Path,
+                 expected: Optional[Tuple[int, int]] = None) -> None:
+        self.root = root
+        self.trusted = False
+        if not _descriptor_relative_supported():
+            # No call to open relative to a descriptor exists here; the
+            # name is not opened at all (the caller refuses first).
+            self.descriptor: Optional[int] = None
+            return
+        try:
+            # Open the root by name once. What every later component is
+            # checked against is this descriptor, not the name again.
+            self.descriptor = os.open(str(root),
+                                      os.O_RDONLY | _dir_nofollow())
+        except OSError:
+            # The name cannot name a directory: nothing can be opened
+            # relative to it.
+            self.descriptor = None
+            return
+        # ``O_NOFOLLOW`` on the open protects only the final component: a
+        # parent of the root replaced by a link would anchor this handle in
+        # the link's target, and every component below would then be
+        # "safe" relative to the wrong directory. The root is the one
+        # object that cannot be checked by its parent, so the handle itself
+        # is asked where it leads (Windows: the kernel's final path), and
+        # the answer must be the root's real path — the same one the
+        # containment checks use. Where the host cannot answer, the handle
+        # is compared with ``expected``, the identity the access pinned at
+        # construction; without one there is nothing to compare and the
+        # handle is not relied on at all.
+        self.trusted = self._proves_root(expected)
+
+    def _proves_root(self, expected: Optional[Tuple[int, int]] = None) -> bool:
+        if self.descriptor is None:
+            return False
+        try:
+            stats = os.fstat(self.descriptor)
+            if not stat_module.S_ISDIR(stats.st_mode) \
+                    or _is_handle_reparse_point(stats):
+                return False
+        except OSError:
+            return False
+        final = _handle_final_path(self.descriptor)
+        if final is None:
+            # Not Windows: ``O_NOFOLLOW`` refuses a link in the last
+            # position and every component below is opened relative to
+            # this handle, so the descriptor itself is the anchor. The
+            # name cannot be asked instead — ``lstat(self.root)`` follows
+            # a replaced *parent* exactly as the open did, so the two
+            # would agree on the wrong directory. The comparison is with
+            # the identity pinned at construction, before any swap.
+            if expected is None:
+                return False
+            opened = (int(stats.st_dev), int(stats.st_ino))
+            if not stats.st_dev or not stats.st_ino or \
+                    not expected[0] or not expected[1]:
+                return False
+            return opened == expected
+        return _same_real_path(final, self.root)
+
+    def directory(self, *parts: str) -> int:
+        """A descriptor for the directory ``parts`` below the root.
+
+        Every component is opened relative to the descriptor of its parent
+        with ``O_DIRECTORY | O_NOFOLLOW``, so a component that is a link —
+        or is replaced by one between any two steps — fails at that step
+        instead of resolving elsewhere. Only the last descriptor is handed
+        to the caller (which closes it); the intermediates are closed here.
+        Components that do not exist raise :class:`FileNotFoundError`; a
+        handle that cannot be opened at all (no ``dir_fd`` support) raises
+        :class:`FileAccessError` with ``project_root_unavailable``.
+        """
+        descriptor = self.descriptor
+        if descriptor is None or not self.trusted:
+            raise FileAccessError(
+                "this platform cannot open project paths safely",
+                code=CODE_PROJECT_ROOT_UNAVAILABLE)
+        if not parts:
+            # The root descriptor belongs to this handle; a caller closes
+            # what it is given, so hand it a duplicate.
+            return os.dup(descriptor)
+        held: List[int] = []
+        try:
+            for name in parts:
+                child = _open_at(descriptor, name, _dir_nofollow())
+                try:
+                    if not stat_module.S_ISDIR(os.fstat(child).st_mode):
+                        raise NotADirectoryError(errno.ENOTDIR, name)
+                except BaseException:
+                    os.close(child)
+                    raise
+                held.append(child)
+                descriptor = child
+            # The last descriptor is the caller's; the rest are not.
+            for item in held[:-1]:
+                try:
+                    os.close(item)
+                except OSError:
+                    pass
+            held.clear()
+            return descriptor
+        finally:
+            # Anything still held here is from a failed step.
+            for item in held:
+                try:
+                    os.close(item)
+                except OSError:
+                    pass
+
+    def file(self, *parts: str) -> int:
+        """Open the final component as a regular file, relative to its parent.
+
+        The parent directories are opened as :meth:`directory` does; the
+        file itself is opened with ``O_NOFOLLOW`` relative to that
+        descriptor, so it is a link-free object in the directory that was
+        descended, whatever the full path spells now.
+        """
+        parent = self.directory(*parts[:-1])
+        descriptor = None
+        try:
+            descriptor = _open_at(parent, parts[-1], _file_flags())
+        finally:
+            os.close(parent)
+        try:
+            stats = os.fstat(descriptor)
+            if not stat_module.S_ISREG(stats.st_mode) \
+                    or _is_handle_reparse_point(stats):
+                raise IsADirectoryError(errno.EISDIR, "not a regular file",
+                                        parts[-1])
+        except BaseException:
+            # Anything that refuses the opened file closes it: the caller
+            # only ever closes a descriptor that was returned.
+            os.close(descriptor)
+            raise
+        return descriptor
+
+    def listdir(self, *parts: str) -> "os.ScandirIterator":
+        """A listing of the directory ``parts``, opened by descriptor.
+
+        On unix the descriptor itself is scanned, so the entries describe
+        exactly the directory that was descended. Windows cannot scan a
+        descriptor at all, so reaching this on Windows is a refusal rather
+        than an unverified listing.
+        """
+        if not _descriptor_relative_supported() or not self.trusted:
+            raise FileAccessError(
+                "this platform cannot list project paths safely",
+                code=CODE_PROJECT_ROOT_UNAVAILABLE)
+        listing = self.directory(*parts)
+        try:
+            # Hand the descriptor to the iterator, which closes it when
+            # the listing is closed: entries are resolved from it as they
+            # are read. If the iterator could not be created, the caller
+            # could not close what it never received — close it here.
+            return os.scandir(listing)
+        except BaseException:
+            os.close(listing)
+            raise
+
+    def close(self) -> None:
+        if self.descriptor is not None:
+            os.close(self.descriptor)
+            self.descriptor = None
+
+
+def _descriptor_relative_supported() -> bool:
+    """Whether this host can open a path relative to a directory descriptor.
+
+    The check is on the functions, not on the operating system's name: a
+    platform without ``dir_fd`` support cannot make the traversal
+    race-free, and there the access refuses rather than reading by path.
+    This includes Windows, whose ``dir_fd`` and ``O_NOFOLLOW`` are not
+    implemented (``os.supports_dir_fd`` is empty); Windows instead verifies
+    the handle it opened with :func:`_handle_final_path`.
+    """
+    supports = getattr(os, "supports_dir_fd", ())
+    return os.open in supports and os.stat in supports \
+        and getattr(os, "O_NOFOLLOW", 0) != 0 \
+        and getattr(os, "O_DIRECTORY", 0) != 0
+
+
+def _descriptor_enumeration_supported() -> bool:
+    """Whether a directory *descriptor* can be enumerated, not just opened.
+
+    Asked of the very ``scandir`` object this module calls: a host whose
+    ``scandir`` does not accept ``fd`` (Windows' does not) says so by
+    omission from ``os.supports_fd``. Every listing (``list_dir``) and
+    every walk (``search`` / ``find_definitions``) needs it: the entries
+    must come from the proven descriptor, never from a name that could be
+    re-pointed while they are read.
+    """
+    return getattr(os, "scandir", None) in getattr(os, "supports_fd", ())
+
+
+def _guarded_entries(scanned: "os.ScandirIterator",
+                     leaked: Optional[_RootHandle]) -> "_GuardedEntries":
+    return _GuardedEntries(scanned, leaked)
+
+
+def _host_identity_verifiable() -> bool:
+    """Whether a second lookup of the name proves anything about the handle.
+
+    On Windows a file-name lookup passes through ``\\??\\``, which follows
+    every intermediate junction; the identity of the second lookup is
+    therefore evidence about the opened object. On unix a lookup follows a
+    symbolic link anywhere in the path, so a path that was swapped after the
+    open describes somewhere else and says nothing about the handle; the
+    descriptor-relative open is what proves the unix read instead. A
+    directory descriptor, when the platform has one, is scanned instead,
+    so this is only consulted where the handle is read by path.
+    """
+    return os.name == "nt"
+
+
+class _GuardedEntries:
+    """A directory listing that closes what it was opened from.
+
+    The walk opens one root descriptor per directory it enumerates; this
+    closes it when the listing is closed or when the walk abandons it, so
+    no descriptor leaks while many directories are visited.
+    """
+
+    def __init__(self, scanned: "os.ScandirIterator",
+                 leaked: Optional[_RootHandle]) -> None:
+        self._scanned = scanned
+        self._leaked = leaked
+
+    def __iter__(self):
+        return iter(self._scanned)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+    def close(self) -> None:
+        try:
+            self._scanned.close()
+        finally:
+            if self._leaked is not None:
+                self._leaked.close()
+
+
+def _file_flags() -> int:
+    """Flags for opening the final component: read-only, never follow a link."""
+    return (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0))
+
+
+def _dir_nofollow() -> int:
+    """Flags for opening an intermediate directory: a real directory, no link."""
+    return (os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+            | getattr(os, "O_NOFOLLOW", 0))
+
+
+def _is_link_refusal(error: OSError) -> bool:
+    """Whether ``error`` is the kernel refusing to follow a link.
+
+    ``O_NOFOLLOW`` answers ``ELOOP`` on unix. On Windows an ``OSError``
+    raised with that errno is reported as ``ERROR_CANT_RESOLVE_FILENAME``
+    (errcode 10062), which is not ``errno.ELOOP``: both spellings count.
+    """
+    return error.errno in (errno.ELOOP, getattr(errno, "EMLINK", -1),
+                           _WINERROR_CANT_RESOLVE_FILENAME,
+                           _WINERROR_CANT_RESOLVE_FILENAME & 0xFFFF)
+
+
+def _open_at(descriptor: int, name: str, flags: int) -> int:
+    """``os.open`` relative to ``descriptor`` with ``O_NOFOLLOW``.
+
+    A component that is a symbolic link is refused at the open itself
+    (``ELOOP`` / ``EMLINK``); it is never followed and then checked.
+    """
+    try:
+        return os.open(name, flags, dir_fd=descriptor)
+    except OSError as error:
+        if _is_link_refusal(error):
+            raise _ComponentLink(name) from error
+        raise
+
 
 #: How many entries one bounded sort step orders at a time.
 _SORT_CHUNK = 512
@@ -1254,6 +1884,85 @@ def _handle_final_path(descriptor: int) -> Optional[Path]:
     elif raw.startswith("\\\\?\\"):
         raw = raw[len("\\\\?\\"):]
     return Path(raw) if raw else None
+
+
+def _inside_text(text: str, root_text: str, case_insensitive: bool) -> bool:
+    """:meth:`ProjectFileAccess._inside_root` for two already-spelled paths."""
+    if case_insensitive:
+        text, root_text = text.lower(), root_text.lower()
+    if text == root_text:
+        return True
+    return text.startswith(root_text.rstrip("\\/") + os.sep) \
+        or text.startswith(root_text.rstrip("/") + "/")
+
+
+def _same_real_path(final: Path, root: Path) -> bool:
+    """Whether the handle's kernel path is the root's real path.
+
+    ``root`` is the resolved project root (``normalise_project_path``);
+    ``final`` is what the kernel says an opened handle refers to. A root
+    anchored through a replaced parent answers with the link's target and
+    fails here. Case-insensitivity follows the host filesystem's own rule.
+    """
+    final_text, root_text = final.as_posix(), root.as_posix()
+    if final_text.startswith("//") and not root_text.startswith("//"):
+        final_text = final_text[1:]
+    return _inside_text(final_text, root_text,
+                        case_insensitive_fs(root)) and \
+        _inside_text(root_text, final_text, case_insensitive_fs(root))
+
+
+def _verified_directory_entries(root: Path, directory: Path,
+                                case_insensitive: bool) -> "_GuardedEntries":
+    """The Windows walk enumeration: refused, because it cannot be proven.
+
+    A directory opened and proven by its handle says what the *handle*
+    holds; it says nothing about where the *name* the enumeration must use
+    points a moment later. The name can be pointed at an outside junction
+    for exactly the duration of the enumeration and restored before any
+    check that follows, so a comparison after the enumeration is always
+    made against the restored directory and always passes — there is no
+    post-hoc comparison, re-resolution or second handle that shows the
+    yielded entries came from the proven object. Rebuilding the
+    enumeration from the handle (``NtQueryDirectoryFile`` through ctypes)
+    is outside the supported Python API and is not used: a home-grown
+    enumerator would not be proven either.
+
+    So the walk refuses here (``project_root_unavailable``), and this is a
+    refusal rather than a claim of protection. A single listing
+    (:meth:`ProjectFileAccess.list_dir`) needs exactly the same
+    enumeration, so it is refused by the same rule on this platform; the
+    reads keep their verified-handle route, because a read is taken from
+    the handle it opened, never from a name.
+    """
+    raise FileAccessError(
+        "a directory walk cannot be enumerated by handle on this platform",
+        code=CODE_PROJECT_ROOT_UNAVAILABLE, path=str(directory))
+
+
+def _identity_of(path: Path) -> Tuple[int, int]:
+    """``(st_dev, st_ino)`` of ``path`` as the host reports it now."""
+    stats = os.lstat(path) if path.is_symlink() else os.stat(path)
+    return (int(stats.st_dev), int(stats.st_ino))
+
+
+def _parent_traverses_a_link(path: Path) -> bool:
+    """Whether reaching ``path`` from the filesystem root crosses a link.
+
+    A symbolic link, a Windows junction or any other reparse point in a
+    parent of the project root would anchor the project in that target.
+    ``path`` itself is not examined: a project root that *is* spelled
+    through a link was already resolved by ``normalise_project_path`` at
+    construction, so a link found now is one that appeared since.
+    """
+    root = Path(path)
+    for parent in reversed(root.parents):
+        if parent == parent.parent:
+            # The filesystem root or a bare drive (``D:\``) cannot be a link.
+            continue
+        if _is_link(parent):
+            return True
+    return False
 
 
 def _is_reparse_point(path: Path) -> bool:

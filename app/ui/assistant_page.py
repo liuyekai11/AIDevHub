@@ -12,6 +12,12 @@ Session rules, all enforced in ``_clear_session``:
 * switching project or pressing “新建会话” drops the transcript and the
   history, so one project's conversation never leaks into another.
 
+UI V2: the page is embedded in the window's right column and shares the
+workbench's :class:`ProjectState`. A project chosen on another page is
+followed here, and a real project switch still means a new session — but
+an ordinary reload of the list never does, even when the very first
+project is filled in automatically.
+
 Task F2 adds two optional attachment fields — project-relative file paths
 and search keywords — passed to the service with the question. The page
 does no file reading itself: the project's file access layer validates,
@@ -41,6 +47,7 @@ from PySide6.QtWidgets import (
 from ..projects.assistant import AssistantMessage, AssistantTurn
 from .app_services import AppServices
 from .background import BackgroundTask
+from .project_state import ProjectState
 from . import presenters as view
 
 
@@ -62,15 +69,24 @@ def _split_requests(text: str) -> List[str]:
 class AssistantPage(QWidget):
     """Choose a project, model and ask questions about it."""
 
-    def __init__(self, services: AppServices, parent: Any = None):
+    def __init__(self, services: AppServices, parent: Any = None, *,
+                 state: Optional[ProjectState] = None):
         super().__init__(parent)
         self._services = services
         self._task: Optional[BackgroundTask] = None
         self._turns: List[AssistantTurn] = []
         self._project_id: Optional[int] = None
         self._pending_question: str = ""
+        self._state = state if state is not None else ProjectState(services)
+        # UI V2: inside the window the page is built with a parent; a page
+        # built on its own (no parent: tests, scripts) keeps GUI-1's row.
+        # ``parentWidget()`` is already set by ``super().__init__`` above, so
+        # the constructor's argument is what tells the two apart.
+        self._narrow = parent is not None
         self._setup_ui()
-        self.refresh_projects()
+        self.refresh_projects(everywhere=state is None)
+        if state is not None:
+            state.changed.connect(self._on_global_project)
 
     # ------------------------------------------------------------------
     # UI
@@ -78,11 +94,23 @@ class AssistantPage(QWidget):
     def _setup_ui(self) -> None:
         layout = QVBoxLayout(self)
 
+        # UI V2: the workbench embeds this page in its ~350 px right column,
+        # where one row cannot hold the project, the model and both buttons.
+        # A page built on its own keeps the GUI-1 single row.
+        narrow = self._narrow
+
         row = QHBoxLayout()
         row.addWidget(QLabel("项目："))
         self.project_box = QComboBox()
-        self.project_box.setMinimumWidth(260)
+        if not narrow:
+            self.project_box.setMinimumWidth(260)
         row.addWidget(self.project_box, 1)
+        if narrow:
+            # The model and the buttons go on a row of their own; the
+            # stretch keeps the narrow project box from eating the row.
+            row.addStretch(1)
+            layout.addLayout(row)
+            row = QHBoxLayout()
 
         row.addWidget(QLabel("模型："))
         self.model_box = QComboBox()
@@ -103,21 +131,48 @@ class AssistantPage(QWidget):
         layout.addLayout(row)
 
         self.hint = QLabel("选择项目后输入问题；回答只依据该项目的已存上下文。")
+        self.hint.setWordWrap(narrow)   # the column is ~350 px wide
         layout.addWidget(self.hint)
 
-        materials = QHBoxLayout()
-        materials.addWidget(QLabel("附加文件："))
-        self.files_edit = QLineEdit()
-        self.files_edit.setPlaceholderText(
-            "项目内相对路径，多个用逗号分隔，如 app/main.py, README.md")
-        materials.addWidget(self.files_edit, 2)
-        materials.addWidget(QLabel("搜索关键词："))
-        self.keywords_edit = QLineEdit()
-        self.keywords_edit.setPlaceholderText("在项目文本中搜索，多个用逗号分隔")
-        materials.addWidget(self.keywords_edit, 1)
+        if narrow:
+            # Two fields on one line leave each ~130 px: they are stacked
+            # in the panel, and the idle hint below them is hidden there
+            # (it repeats what the placeholder text already says).
+            materials = QVBoxLayout()
+            materials_row = QHBoxLayout()
+            materials_row.addWidget(QLabel("附加文件："))
+            self.files_edit = QLineEdit()
+            self.files_edit.setPlaceholderText(
+                "项目内相对路径，多个用逗号分隔，如 app/main.py, README.md")
+            materials_row.addWidget(self.files_edit, 1)
+            materials.addLayout(materials_row)
+            keyword_row = QHBoxLayout()
+            keyword_row.addWidget(QLabel("搜索关键词："))
+            self.keywords_edit = QLineEdit()
+            self.keywords_edit.setPlaceholderText(
+                "在项目文本中搜索，多个用逗号分隔")
+            keyword_row.addWidget(self.keywords_edit, 1)
+            materials.addLayout(keyword_row)
+            self.materials_hint = QLabel(_MATERIALS_IDLE_HINT)
+            self.materials_hint.setWordWrap(True)
+            self.materials_hint.setVisible(False)
+        else:
+            materials = QHBoxLayout()
+            materials.addWidget(QLabel("附加文件："))
+            self.files_edit = QLineEdit()
+            self.files_edit.setPlaceholderText(
+                "项目内相对路径，多个用逗号分隔，如 app/main.py, README.md")
+            materials.addWidget(self.files_edit, 2)
+            materials.addWidget(QLabel("搜索关键词："))
+            self.keywords_edit = QLineEdit()
+            self.keywords_edit.setPlaceholderText(
+                "在项目文本中搜索，多个用逗号分隔")
+            materials.addWidget(self.keywords_edit, 1)
+            self.materials_hint = QLabel(_MATERIALS_IDLE_HINT)
+            self.materials_hint.setWordWrap(True)
         layout.addLayout(materials)
-        self.materials_hint = QLabel(_MATERIALS_IDLE_HINT)
         layout.addWidget(self.materials_hint)
+        self._materials_idle = _MATERIALS_IDLE_HINT
 
         splitter = QSplitter(Qt.Vertical)
         self.transcript = QTextBrowser()
@@ -146,37 +201,65 @@ class AssistantPage(QWidget):
     # ------------------------------------------------------------------
     # Projects
     # ------------------------------------------------------------------
-    def refresh_projects(self) -> None:
-        """Reload the combo, keeping the current project when it exists."""
-        current = self.project_box.currentData()
-        self.project_box.blockSignals(True)
-        try:
-            self.project_box.clear()
-            try:
-                projects = self._services.list_projects()
-            except Exception:  # noqa: BLE001 - shown, not raised
-                self.hint.setText("读取项目列表失败，请查看日志。")
-                projects = []
-            for project in projects:
-                self.project_box.addItem(f"{project.id} · {project.name}",
-                                         project.id)
-            if current is not None:
-                index = self.project_box.findData(current)
-                if index >= 0:
-                    self.project_box.setCurrentIndex(index)
-        finally:
-            self.project_box.blockSignals(False)
+    def refresh_projects(self, *, everywhere: bool = True) -> None:
+        """Reload the project list, keeping the session on an ordinary reload.
+
+        A refresh never starts a new session. Only a project switch the
+        *user* made (here or on another page) does, and that arrives through
+        :meth:`_on_project_changed` / :meth:`_on_global_project`; the
+        automatic pick of the first project after an empty list is a load,
+        not a switch, so it keeps a transcript written before any project
+        was known.
+        """
+        if everywhere:
+            self._state.refresh()
+        else:
+            self._state.reload()
+        self._render_projects(self._state.current_id)
+        if self._state.error:
+            self.hint.setText(self._state.error)
         self._project_id = self._current_project()
+
+    def _render_projects(self, project_id: Optional[int]) -> None:
+        box = self.project_box
+        box.blockSignals(True)
+        try:
+            box.clear()
+            for project in self._state.projects:
+                box.addItem(self._state.label(project.id), project.id)
+            if project_id is not None:
+                index = box.findData(project_id)
+                if index >= 0:
+                    box.setCurrentIndex(index)
+        finally:
+            box.blockSignals(False)
 
     def _current_project(self) -> Optional[int]:
         data = self.project_box.currentData()
         return int(data) if isinstance(data, int) else None
 
     def _on_project_changed(self, _index: int = -1) -> None:
+        """The user picked a project here: switch, and tell the others."""
         project_id = self._current_project()
+        if project_id is not None:
+            self._state.select(project_id)
         if project_id != self._project_id:
             self.new_session()
         self._project_id = project_id
+
+    def _on_global_project(self, project_id) -> None:
+        """Another page changed the project.
+
+        A user's choice starts a new session; a project that appears or
+        disappears through a reload does not by itself. The selection is
+        always followed.
+        """
+        self._render_projects(self._state.current_id)
+        selected = self._current_project()
+        if selected != self._project_id:
+            if self._state.reason in ("select", "add"):
+                self.new_session()
+            self._project_id = selected
 
     # ------------------------------------------------------------------
     # Session
@@ -192,11 +275,17 @@ class AssistantPage(QWidget):
         self.input.clear()
         self.files_edit.clear()
         self.keywords_edit.clear()
-        self.materials_hint.setText(_MATERIALS_IDLE_HINT)
+        self._set_materials_idle()
         self.hint.setText("新会话已开始；历史只保存在本次会话中。")
 
     def _history(self) -> List[AssistantMessage]:
         return [turn.as_message() for turn in self._turns]
+
+    def _set_materials_idle(self) -> None:
+        """Back to the idle text; hidden in the narrow workbench column."""
+        self.materials_hint.setText(self._materials_idle)
+        if self._narrow:
+            self.materials_hint.setVisible(False)
 
     def _render(self) -> None:
         self.transcript.setPlainText(view.chat_transcript(self._turns))
@@ -300,8 +389,9 @@ class AssistantPage(QWidget):
         failed = view.material_errors_text(turn.material_errors)
         if failed:
             self.materials_hint.setText("部分附加材料未能提供：\n" + failed)
+            self.materials_hint.setVisible(True)
         else:
-            self.materials_hint.setText(_MATERIALS_IDLE_HINT)
+            self._set_materials_idle()
 
     def _show_error(self, error: BaseException) -> None:
         self._restore_actions()

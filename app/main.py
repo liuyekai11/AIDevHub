@@ -39,6 +39,21 @@ def main() -> int:
     # anything that can fail during startup. Exactly one is created here.
     app = QApplication(sys.argv)
 
+    # UI V2: one dark, minimal stylesheet for the whole workbench. Applied
+    # before anything is shown so no widget is ever painted with the
+    # platform's default light palette.
+    try:
+        from .ui.theme import apply_theme
+
+        apply_theme(app)
+    except ImportError:
+        # PySide6 is not installed: the database error dialog below reports
+        # that, exactly as before — the theme is cosmetic.
+        pass
+    except Exception:
+        # A broken stylesheet must not stop the application from starting.
+        logger.exception("Could not apply the UI theme")
+
     # Initialize database. A failure here means the schema could not be
     # brought up to date, so the main window must not be created: it would
     # run against an incomplete or incompatible database.

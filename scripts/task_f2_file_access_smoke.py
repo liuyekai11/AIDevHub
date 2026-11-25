@@ -72,8 +72,9 @@ def _offline(root: str) -> int:
     _attempt("read missing", lambda: access.read_text("__missing__.txt"))
 
     print("listing:")
-    listing = access.list_dir("")
-    print(f"  entries={len(listing.entries)} ignored={list(listing.ignored)}")
+    # On Windows a listing is refused whole (no descriptor enumeration);
+    # the smoke run reports that stable code instead of a count.
+    _attempt("list root", lambda: access.list_dir(""))
 
     print("reading:")
     text_files = []
