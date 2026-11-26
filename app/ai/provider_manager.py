@@ -76,10 +76,17 @@ class ProviderManager:
 
     def __init__(self, settings: Settings | None = None,
                  model_registry: ModelRegistry | None = None,
-                 environ: Dict[str, str] | None = None):
+                 environ: Dict[str, str] | None = None,
+                 credential_store: Any = None):
         self._settings = settings if settings is not None else get_settings()
         self._model_registry = model_registry if model_registry is not None else ModelRegistry()
         self._environ = environ
+        # P1.3: keys the user saved in the app. The environment always wins;
+        # see :mod:`app.ai.credential_store` for the precedence rules. A
+        # stored key counts only once ``allow_saved_credentials`` is set
+        # (the application's saving-keys decision).
+        self._credentials = credential_store
+        self.allow_saved_credentials = True
         self._registrations: Dict[str, ProviderRegistration] = {}
         self._instances: Dict[str, BaseProvider] = {}
         self._states: Dict[str, ProviderState] = {}
@@ -126,6 +133,41 @@ class ProviderManager:
 
     def list_registrations(self) -> List[ProviderRegistration]:
         return list(self._registrations.values())
+
+    @property
+    def credential_store(self) -> Any:
+        """Where user-saved keys live (``None`` when only the env is used)."""
+        return self._credentials
+
+    def set_credentials(self, store: Any, *,
+                        allow_saved: bool = True) -> None:
+        """Hand the manager the app's credential store (P1.3).
+
+        Only a reference and a flag change: no provider is instantiated and
+        nothing is read from disk. Cached instances and states are dropped
+        only when the store changes, so the next use resolves the new key.
+        """
+        if store is not self._credentials:
+            self._forget_all()
+        self._credentials = store
+        self.allow_saved_credentials = bool(allow_saved)
+
+    def _forget_all(self) -> None:
+        for provider_id in list(self._registrations):
+            self._forget(provider_id)
+
+    def api_key_status(self, provider_id: str) -> str:
+        """``env`` / ``saved`` / ``none`` for this provider — never a value.
+
+        ``saved`` means a key was stored in the app and no environment
+        variable is set, so this key is the one the provider would use.
+        """
+        registration = self._require_registration(provider_id)
+        from .credential_store import api_key_status
+
+        return api_key_status(provider_id, self._env_source(),
+                              registration.api_key_env, self._credentials,
+                              allow_saved=self.allow_saved_credentials)
 
     # ------------------------------------------------------------------
     # Instances and state
@@ -208,7 +250,30 @@ class ProviderManager:
             self._last_errors[provider_id] = str(error or "connection_failed")
         else:
             self._last_errors.pop(provider_id, None)
+        if isinstance(result, dict):
+            # P1.3-B: the source of the key this probe actually used, so the
+            # page cannot show one source while the request used another.
+            # A new dict: the provider's own result is never mutated.
+            return self._stamp_key_source(provider_id, result)
         return result
+
+    def _stamp_key_source(self, provider_id: str,
+                          result: Dict[str, Any]) -> Dict[str, Any]:
+        """Copy ``result`` and add ``api_key_source``.
+
+        Asked *after* the probe, but the answer is re-read, not remembered:
+        it is what an identical request would use now. ``_resolve_config``
+        and ``api_key_status`` run the same resolution, so a key saved or
+        cleared since the instance was built cannot make them disagree.
+        """
+        stamped = dict(result)
+        try:
+            source: Any = self.api_key_status(provider_id)
+        except ProviderError:
+            source = None
+        if source is not None:
+            stamped["api_key_source"] = source
+        return stamped
 
     def last_error(self, provider_id: str) -> str | None:
         self._require_registration(provider_id)
@@ -258,15 +323,22 @@ class ProviderManager:
         return self._resolve_config(registration)["state"]
 
     def _env(self, name: str) -> str | None:
-        source = self._environ if self._environ is not None else os.environ
-        return source.get(name)
+        return self._env_source().get(name)
+
+    def _env_source(self) -> Any:
+        return self._environ if self._environ is not None else os.environ
 
     def _resolve_config(self, registration: ProviderRegistration) -> Dict[str, Any]:
         """Build constructor kwargs without ever exposing secret values."""
         kwargs: Dict[str, Any] = {}
 
         if registration.api_key_env:
-            api_key = self._env(registration.api_key_env)
+            from .credential_store import effective_api_key
+
+            api_key = effective_api_key(
+                registration.provider_id, self._env_source(),
+                registration.api_key_env, self._credentials,
+                allow_saved=self.allow_saved_credentials)
             if not api_key:
                 return {"state": ProviderState.NOT_CONFIGURED, "kwargs": {}}
             kwargs["api_key"] = api_key

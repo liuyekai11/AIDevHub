@@ -15,11 +15,12 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import List, MutableMapping, Optional
+from typing import Any, List, MutableMapping, Optional
 
 from sqlalchemy.orm import sessionmaker
 
 from ..ai.ai_service import AIService
+from ..ai.credential_store import CredentialError
 from ..ai.provider_manager import ProviderState
 from ..core.config import DATA_DIR, Settings, get_settings
 from ..database import database as db
@@ -51,7 +52,8 @@ class AppServices:
                  settings: Optional[Settings] = None,
                  ai_service: Optional[AIService] = None,
                  reader: Optional[ProjectContextReader] = None,
-                 environ: Optional[MutableMapping[str, str]] = None) -> None:
+                 environ: Optional[MutableMapping[str, str]] = None,
+                 credential_store: Optional[Any] = None) -> None:
         self.settings = settings if settings is not None else get_settings()
         # Read once, when the assembly is built: the pages ask repeatedly.
         self._environ = os.environ if environ is None else environ
@@ -60,7 +62,32 @@ class AppServices:
         self.context_service = ProjectContextService(
             session_factory=factory)
         self.reader = reader or ProjectContextReader(session_factory=factory)
+        # P1.3: keys saved in the app count only when the app saves them.
+        self.save_keys_enabled = str(self._environ.get(
+            "AI_SAVE_API_KEY", "1")).strip().lower() not in (
+                "", "0", "false", "no", "off")
+        if not self.save_keys_enabled:
+            self._credential_store = None
+        elif credential_store is not None:
+            self._credential_store = credential_store
+        else:
+            from ..ai.credential_store import ProviderCredentialStore
+
+            self._credential_store = ProviderCredentialStore.under(DATA_DIR)
+        self._credentials_changed = False
         self.ai_service = ai_service or self._build_ai_service()
+        # P1.3: attach the store the manager resolves keys from. Duck-typed:
+        # an AI layer without a manager (a page test's stand-in) is left
+        # alone, and so is a stand-in manager without ``set_credentials``.
+        manager = getattr(self.ai_service, "manager", None)
+        set_credentials = getattr(manager, "set_credentials", None)
+        if callable(set_credentials):
+            try:
+                set_credentials(self._credential_store,
+                                allow_saved=self.save_keys_enabled)
+            except (AttributeError, TypeError):
+                # A stand-in that predates the store keeps its own answer.
+                pass
         self.understanding_service = ProjectUnderstandingService(
             ai_service=self.ai_service, reader=self.reader)
         self.assistant_service = ProjectAssistantService(
@@ -112,16 +139,85 @@ class AppServices:
         return self.ai_service.available_models()
 
     def api_key_configured(self, provider_id: str = "deepseek") -> bool:
-        """Presence of the provider's key env var — the value is not read."""
-        manager = self.ai_service.manager
+        """Whether the provider's key is present — the value is not read."""
+        if self.api_key_source(provider_id) == "none":
+            return False
+        return True
+
+    def api_key_source(self, provider_id: str = "deepseek") -> str:
+        """``env`` / ``saved`` / ``none``: where the key comes from."""
+        manager = getattr(self.ai_service, "manager", None)
+        if manager is None or not manager.is_registered(provider_id):
+            return "none"
+        status_of = getattr(manager, "api_key_status", None)
+        if callable(status_of):
+            return status_of(provider_id)
+        # A stand-in manager that predates the credential store answers the
+        # old way: only the environment counts.
         registration = manager.get_registration(provider_id)
         env_name = getattr(registration, "api_key_env", None)
         if not env_name:
-            return False
+            return "none"
         source = getattr(manager, "_environ", None)
         if not isinstance(source, dict):
             source = self._environ
-        return bool(source.get(env_name))
+        return "env" if source.get(env_name) else "none"
+
+    @property
+    def credential_store(self):
+        """Where keys saved in the app live (``None`` when saving is off)."""
+        return self._credential_store
+
+    def save_api_key(self, provider_id: str = "deepseek", api_key: str = ""):
+        """Save a key in the app; the next use of the provider picks it up.
+
+        The key is validated by the store and written to its file; the
+        provider's cached instance is then refreshed (no instantiation, no
+        network here). Returns ``{"provider_id", "changed"}`` — no value.
+        """
+        store = self.credential_store
+        if store is None:
+            raise CredentialError("key_saving_disabled",
+                                  "saving keys is turned off in this app")
+        manager = self.ai_service.manager
+        registration = manager.get_registration(provider_id)
+        if registration is None:
+            raise CredentialError("provider_unknown",
+                                  f"provider {provider_id!r} is not registered")
+        result = store.save(provider_id, api_key)
+        manager.refresh(provider_id)
+        self._credentials_changed = True
+        self._record_credential("key_saved", provider_id,
+                                "changed" if result["changed"] else "same")
+        return result
+
+    def clear_api_key(self, provider_id: str = "deepseek") -> bool:
+        """Forget the key saved in the app; the provider falls back to env."""
+        store = self.credential_store
+        if store is None:
+            raise CredentialError("key_saving_disabled",
+                                  "saving keys is turned off in this app")
+        manager = self.ai_service.manager
+        if manager.get_registration(provider_id) is None:
+            raise CredentialError("provider_unknown",
+                                  f"provider {provider_id!r} is not registered")
+        removed = store.clear(provider_id)
+        manager.refresh(provider_id)
+        self._credentials_changed = True
+        self._record_credential("key_cleared", provider_id,
+                                "removed" if removed else "absent")
+        return removed
+
+    @property
+    def credentials_changed(self) -> bool:
+        """Whether this session saved or cleared a key."""
+        return self._credentials_changed
+
+    @staticmethod
+    def _record_credential(event: str, provider_id: str, outcome: str) -> None:
+        # Never the key itself, never a prefix of it.
+        logger.info("provider_credential: event=%s provider=%s outcome=%s",
+                    event, provider_id, outcome)
 
     def check_provider(self, provider_id: str = "deepseek"):
         return self.ai_service.check_provider(provider_id)

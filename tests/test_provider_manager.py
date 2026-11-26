@@ -879,3 +879,139 @@ def test_ai_service_preserves_provider_custom_fields():
     assert result["success"] is True
     assert result["provider"] == "custom-provider"
     assert result["model"] == "custom-model"
+
+
+# ----------------------------------------------------------------------
+# P1.3-B: every check result names the key source the probe used
+# ----------------------------------------------------------------------
+def _store_manager(tmp_path, environ, *, allow_saved=True):
+    from app.ai.credential_store import ProviderCredentialStore
+
+    store = ProviderCredentialStore.under(tmp_path)
+    manager = ProviderManager(settings=_settings(), environ=dict(environ),
+                              credential_store=store)
+    manager.set_credentials(store, allow_saved=allow_saved)
+    manager.register(_fake_registration())
+    return manager, store
+
+
+def _keyless_registration(api_key_env=None):
+    return ProviderRegistration(
+        provider_id="fake", provider_class=FakeProvider,
+        display_name="Fake", api_key_env=api_key_env)
+
+
+def test_check_connection_stamps_the_environment_source(tmp_path):
+    manager, _store = _store_manager(tmp_path, {"FAKE_API_KEY": "k"})
+    instance = manager.get_instance("fake")
+    before = dict(instance.connection_result)
+
+    result = manager.check_connection("fake")
+
+    assert result["api_key_source"] == "env"
+    # A copy: the provider's own result is never mutated.
+    assert instance.connection_result == before
+    assert "api_key_source" not in instance.connection_result
+    assert "k" not in repr(result["api_key_source"])
+
+
+def _keyless_manager(tmp_path, environ):
+    """A registration without an env key: probes run, nothing configures it."""
+    manager, store = _store_manager(tmp_path, environ)
+    manager.unregister("fake")
+    manager.register(_keyless_registration())
+    return manager, store
+
+
+def test_check_connection_stamps_the_saved_source(tmp_path):
+    manager, store = _store_manager(tmp_path, {})
+    store.save("fake", "sk-saved-0123456789")
+
+    result = manager.check_connection("fake")
+
+    assert result["api_key_source"] == "saved"
+    assert "sk-saved" not in repr(result)
+
+
+def test_check_connection_stamps_the_absent_source(tmp_path):
+    manager, _store = _keyless_manager(tmp_path, {})
+
+    result = manager.check_connection("fake")
+
+    assert result["ok"] is True          # the probe itself still answers
+    assert result["api_key_source"] == "none"
+
+    manager.allow_saved_credentials = False   # the app said "no" (P1.3)
+    assert manager.check_connection("fake")["api_key_source"] == "none"
+
+
+def test_a_provider_with_no_key_at_all_is_not_probed(tmp_path):
+    manager, _store = _store_manager(tmp_path, {})
+
+    with pytest.raises(ProviderError):
+        manager.check_connection("fake")
+    assert manager.get_state("fake") == ProviderState.NOT_CONFIGURED
+
+
+def test_a_saved_key_that_cannot_build_a_provider_refuses_the_check(
+        tmp_path):
+    """The manager refuses with its state — and never with a value."""
+    store_setup = _store_manager(tmp_path, {"FAKE_API_KEY": "k"})
+    manager, store = store_setup
+    manager.unregister("fake")
+    manager.register(ProviderRegistration(
+        provider_id="fake", provider_class=FakeProvider,
+        display_name="Fake", api_key_env="FAKE_API_KEY",
+        base_url_setting="fake_base_url"))
+    manager.settings.fake_base_url = "not-a-url"
+    store.save("fake", "sk-saved-0123456789")
+
+    with pytest.raises(ProviderError) as caught:
+        manager.check_connection("fake")
+
+    assert manager.get_state("fake") == ProviderState.CONFIGURATION_INVALID
+    assert "sk-saved" not in str(caught.value)
+    # Nothing was touched: the saved key is still there.
+    assert store.has_key("fake") is True
+
+
+def test_check_sources_follow_the_store_through_a_hot_reload(tmp_path):
+    """Save, clear and the environment each change the next stamp."""
+    manager, store = _store_manager(tmp_path, {})
+    store.save("fake", "sk-saved-0123456789")
+
+    assert manager.check_connection("fake")["api_key_source"] == "saved"
+    assert manager.get_instance("fake").api_key == "sk-saved-0123456789"
+
+    manager._environ["FAKE_API_KEY"] = "env-key-0123456789"
+    manager.refresh("fake")
+    assert manager.check_connection("fake")["api_key_source"] == "env"
+    assert manager.get_instance("fake").api_key == "env-key-0123456789"
+
+    del manager._environ["FAKE_API_KEY"]
+    manager.refresh("fake")
+    assert manager.check_connection("fake")["api_key_source"] == "saved"
+
+    store.clear("fake")
+    manager.refresh("fake")
+    assert manager.api_key_status("fake") == "none"
+    with pytest.raises(ProviderError):
+        manager.check_connection("fake")
+
+
+def test_a_saving_disabled_key_is_not_the_counted_source(tmp_path):
+    manager, store = _keyless_manager(tmp_path, {})
+    store.save("fake", "sk-saved-0123456789")
+    manager.set_credentials(store, allow_saved=False)
+
+    # The app said no; the store's key is neither used nor reported.
+    assert manager.check_connection("fake")["api_key_source"] == "none"
+    assert manager.api_key_status("fake") == "none"
+
+
+def test_ai_service_check_provider_reports_the_source(tmp_path):
+    store_setup = _store_manager(tmp_path, {"FAKE_API_KEY": "k"})
+    manager, _store = store_setup
+    result = AIService(manager=manager).check_provider("fake")
+
+    assert result["api_key_source"] == "env"

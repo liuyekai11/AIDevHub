@@ -31,6 +31,14 @@ EVIDENCE_LABELS: Dict[str, str] = {
 #: Stable Chinese text for provider error codes. Unknown codes fall back to
 #: the code itself so nothing is hidden; the code is never translated away.
 ERROR_LABELS: Dict[str, str] = {
+    "key_saving_disabled": "此应用不允许保存 API Key，请改用环境变量。",
+    "key_from_environment": "环境变量已提供 API Key，优先级高于应用内保存。",
+    "key_not_text": "API Key 必须是文本。",
+    "key_empty": "API Key 不能为空。",
+    "key_has_whitespace": "API Key 首尾或内部含有空白字符，请重新粘贴。",
+    "key_not_ascii": "API Key 含非 ASCII 字符，请重新粘贴。",
+    "key_length": "API Key 长度应为 8–200 个字符。",
+    "provider_unknown": "没有这个 Provider，无法保存。",
     "timeout": "模型请求超时",
     "rate_limited": "请求被限流，请稍后重试",
     "unauthorized": "Provider 拒绝了凭据，请检查 API Key",
@@ -67,8 +75,8 @@ ERROR_LABELS: Dict[str, str] = {
 ERROR_ADVICE: Dict[str, str] = {
     "timeout": "建议：稍后重试，或检查网络与代理设置。",
     "rate_limited": "建议：等待一段时间后重试。",
-    "unauthorized": "建议：核对 .env 中的 API Key 是否有效。",
-    "no_api_key": "建议：在 .env 中配置 DEEPSEEK_API_KEY 后重启。",
+    "unauthorized": "建议：核对 .env 或本页保存的 API Key 是否有效。",
+    "no_api_key": "建议：在 .env 中配置 DEEPSEEK_API_KEY，或在模型页保存 API Key。",
     "truncated": "建议：重试一次；若持续出现，请检查上下文是否过大。",
     "reasoning_exhausted": "建议：重试一次；该请求已关闭推理模式，若仍出现请稍后重试。",
     "empty_content": "建议：重试一次。",
@@ -527,6 +535,11 @@ def connection_rows(provider_id: str, result: Any) -> List[List[str]]:
     rows = [[f"{provider_id} 连通性", "通过" if ok else "失败"]]
     if result.get("error"):
         rows.append(["错误码", str(result["error"])])
+    # P1.3-B: which key the probe used — shown even for its absence, since
+    # "no key" is exactly what a user checking connectivity needs to know.
+    if "api_key_source" in result:
+        rows.append(["本次使用的 Key 来源",
+                     api_key_source_text(result.get("api_key_source"))])
     transport = result.get("transport")
     if transport:
         rows.append(["传输方式", str(transport)])
@@ -543,6 +556,70 @@ def connection_rows(provider_id: str, result: Any) -> List[List[str]]:
 def api_key_state(has_key: bool) -> str:
     """Key presence only — the value is never read into the GUI."""
     return "已配置（值不显示）" if has_key else "未配置"
+
+
+# ----------------------------------------------------------------------
+# API key saving (P1.3: in-app configuration + hot reload)
+# ----------------------------------------------------------------------
+KEY_SOURCE_TEXT: Dict[str, str] = {
+    "env": "环境变量（优先级最高）",
+    "saved": "本应用已保存",
+    "none": "未配置",
+}
+
+
+def api_key_source_text(source: Any) -> str:
+    """Where the key comes from — never the key itself."""
+    return KEY_SOURCE_TEXT.get(str(source or "none"), "未配置")
+
+
+def api_key_hint(source: Any, saving_enabled: bool = True) -> str:
+    """One line under the key controls: what saving will (not) do."""
+    if not saving_enabled:
+        return ("本应用已关闭“保存 API Key”（AI_SAVE_API_KEY），"
+                "请使用环境变量。")
+    key_source = str(source or "none")
+    if key_source == "env":
+        return ("环境变量已提供 API Key，优先级高于应用内保存；"
+                "清除已保存的 Key 不会影响环境变量。")
+    if key_source == "saved":
+        return "当前使用本应用保存的 Key；保存新 Key 后立即生效，无需重启。"
+    return "尚未配置 API Key：可在下方粘贴并保存，保存后立即生效，无需重启。"
+
+
+def connection_source_line(provider_id: str, source: Any) -> str:
+    """What a just-finished check used, and where to look if it failed."""
+    if str(source or "none") == "none":
+        return ("{} 连通性检查：本次未使用 API Key（来源：未配置），"
+                "结果不代表账号可用性。".format(provider_id))
+    return "{} 连通性检查：本次使用的 Key 来源为 {}。".format(
+        provider_id, api_key_source_text(source))
+
+
+def save_check_hint(provider_id: str, source: Any) -> str:
+    """After a save: the new source plus the one step that proves it works."""
+    if str(source or "none") == "none":
+        return "API Key 已保存，下一次 AI 请求即生效（无需重启）。"
+    return ("API Key 已保存，下一次 AI 请求即生效（无需重启）；"
+            "当前来源：{}。建议点击「检查连通性」验证新 Key。".format(
+                api_key_source_text(source)))
+
+
+def api_key_save_line(provider_id: str, source: Any) -> str:
+    """Status line after a save/clear: the new source, verified by re-query."""
+    return "{}：{}".format(provider_id, api_key_source_text(source))
+
+
+def key_error_text(error: BaseException) -> str:
+    """One line for a refused save/clear: label + stable code.
+
+    ``KeyRejected`` carries a ``reason``; service refusals carry a ``code``.
+    Never includes the typed value.
+    """
+    reason = getattr(error, "reason", None)
+    if isinstance(reason, str) and reason.strip():
+        return error_label(reason)
+    return error_text(error)
 
 
 # ----------------------------------------------------------------------
@@ -800,6 +877,7 @@ __all__ = [
     "chat_bubble",
     "chat_transcript",
     "connection_rows",
+    "connection_source_line",
     "context_json",
     "context_summary",
     "context_warnings",
@@ -874,6 +952,7 @@ __all__ += [
     "changes_error_text",
     "line_ending_text",
     "plan_refusal_text",
+    "save_check_hint",
     "simple_rows_widget",
     "undo_outcome_text",
 ]

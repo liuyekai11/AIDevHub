@@ -379,6 +379,34 @@ def test_api_key_state_never_reveals_the_value():
     assert view.api_key_state(False) == "未配置"
 
 
+def test_api_key_source_text_names_the_source_only():
+    assert "环境变量" in view.api_key_source_text("env")
+    assert "本应用" in view.api_key_source_text("saved")
+    assert view.api_key_source_text("none") == "未配置"
+    assert view.api_key_source_text(None) == "未配置"
+    assert view.api_key_source_text("something-else") == "未配置"
+
+
+def test_api_key_hint_explains_the_current_route():
+    assert "尚未配置" in view.api_key_hint("none")
+    assert "立即生效" in view.api_key_hint("saved")
+    assert "环境变量" in view.api_key_hint("env")
+    assert "清除" in view.api_key_hint("env")
+    off = view.api_key_hint("env", saving_enabled=False)
+    assert "AI_SAVE_API_KEY" in off and "环境变量" in off
+
+
+def test_key_error_text_uses_the_rejection_reason():
+    from app.ai.credential_store import KeyRejected
+
+    text = view.key_error_text(KeyRejected("key_has_whitespace"))
+    assert "空白" in text and "key_has_whitespace" in text
+    from app.ai.credential_store import CredentialError
+
+    text = view.key_error_text(CredentialError("key_saving_disabled"))
+    assert "key_saving_disabled" in text
+
+
 # ----------------------------------------------------------------------
 # Errors
 # ----------------------------------------------------------------------
@@ -509,3 +537,47 @@ def test_material_errors_text_is_empty_without_failures():
          {"request": "y", "code": "no_search_hits"}])
     assert text_value.count("\n") == 1
     assert "二进制" in text_value and "没有匹配结果" in text_value
+
+
+# ----------------------------------------------------------------------
+# P1.3-B: connectivity check names the key source it used
+# ----------------------------------------------------------------------
+def test_connection_rows_name_the_source_the_probe_used():
+    rows = view.connection_rows("deepseek", {
+        "ok": False, "error": "unauthorized", "transport": "http",
+        "elapsed": 0.2, "api_key_source": "saved"})
+    assert ["错误码", "unauthorized"] in rows
+    assert ["本次使用的 Key 来源", "本应用已保存"] in rows
+    assert ["传输方式", "http"] in rows
+
+
+def test_connection_rows_show_an_absent_source_explicitly():
+    rows = view.connection_rows("deepseek", {
+        "ok": False, "error": "no_api_key", "api_key_source": "none",
+        "transport": "http"})
+    assert ["本次使用的 Key 来源", "未配置"] in rows
+
+
+def test_connection_rows_without_a_source_keep_the_old_shape():
+    # A manager that does not stamp: no invented source line.
+    rows = view.connection_rows("deepseek", {"ok": True, "transport": "http"})
+    assert all("Key 来源" not in cell for row in rows for cell in row)
+
+
+def test_connection_source_line_names_the_source_or_its_absence():
+    line = view.connection_source_line("deepseek", "env")
+    assert "deepseek" in line and "环境变量" in line
+    absent = view.connection_source_line("deepseek", "none")
+    assert "未使用 API Key" in absent and "不代表账号可用性" in absent
+    # Unknown shapes never render as a half-empty source.
+    assert "未使用 API Key" in view.connection_source_line("deepseek", None)
+
+
+def test_save_check_hint_reports_the_source_and_suggests_a_check():
+    hint = view.save_check_hint("deepseek", "saved")
+    assert "即生效" in hint and "本应用已保存" in hint
+    assert "检查连通性" in hint
+    env = view.save_check_hint("deepseek", "env")
+    assert "环境变量" in env and "检查连通性" in env
+    none = view.save_check_hint("deepseek", "none")
+    assert "即生效" in none and "检查连通性" not in none

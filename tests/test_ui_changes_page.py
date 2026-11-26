@@ -544,6 +544,10 @@ def test_the_only_write_call_site_is_the_confirmation_handler():
 
 
 def test_no_other_production_module_replaces_a_file():
+    # The one other writer the project allows: the credential store, which
+    # atomically replaces its own JSON file in data/ — never a project file
+    # (P1.3, ``app/ai/credential_store.py``).
+    allowed = {"app/projects/file_write.py", "app/ai/credential_store.py"}
     offenders = []
     for base, _dirs, files in os.walk(REPO / "app"):
         for name in files:
@@ -551,7 +555,7 @@ def test_no_other_production_module_replaces_a_file():
                 continue
             path = Path(base) / name
             relative = path.relative_to(REPO).as_posix()
-            if relative == "app/projects/file_write.py":
+            if relative in allowed:
                 continue
             text = path.read_text(encoding="utf-8")
             if re.search(r"\bos\.replace\(|\bshutil\.move\("

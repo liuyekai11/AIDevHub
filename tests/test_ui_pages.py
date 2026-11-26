@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (  # noqa: E402
 )
 
 from app.core.config import Settings  # noqa: E402
+from app.ai.credential_store import ProviderCredentialStore  # noqa: E402
 from app.projects.adapter_base import TechStack  # noqa: E402
 from app.projects.understanding.models import (  # noqa: E402
     EvidenceItem,
@@ -249,9 +250,21 @@ def _result(project_id: int = 1) -> ProjectUnderstandingResult:
 # ----------------------------------------------------------------------
 # AppServices wiring
 # ----------------------------------------------------------------------
-def test_app_services_without_api_key_is_a_normal_state(session_factory):
-    services = AppServices(session_factory=session_factory,
-                           settings=Settings(), environ={})
+def test_app_services_without_api_key_is_a_normal_state(
+        session_factory, tmp_path, monkeypatch):
+    # The manager reads the real environment and Settings() loads the
+    # developer's .env since python-dotenv 1.2 (override=False does not stop
+    # it). This test is about the "no key" state, so Settings is replaced by
+    # a plain object and the env var is removed for the test's duration.
+    # Real credentials are never read by the suite.
+    from types import SimpleNamespace
+
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    services = AppServices(
+        session_factory=session_factory,
+        settings=SimpleNamespace(default_model="deepseek-flash"),
+        environ={},
+        credential_store=ProviderCredentialStore.under(tmp_path))
     assert services.api_key_configured("deepseek") is False
     assert services.list_projects() == []
     assert "deepseek" in services.provider_ids()
@@ -732,5 +745,450 @@ def test_models_page_connectivity_failure_is_reported(app, fake_services,
         assert _pump(app, lambda: dialogs)
         assert dialogs
         assert page.btn_check.isEnabled() is True
+    finally:
+        page.close()
+
+
+# ----------------------------------------------------------------------
+# Models page: saving an API key in the app (P1.3)
+# ----------------------------------------------------------------------
+def _key_services(session_factory, tmp_path, environ=None):
+    """Real AppServices + real manager, only the store's file is isolated."""
+    from types import SimpleNamespace
+
+    from app.ai.provider_manager import (
+        ProviderManager, ProviderRegistration,
+    )
+    from tests.test_credential_store import _Provider
+
+    store = ProviderCredentialStore.under(tmp_path)
+    manager = ProviderManager(
+        settings=SimpleNamespace(deepseek_base_url="https://api.deepseek.com",
+                                 default_model="deepseek-flash"),
+        environ=dict(environ or {}))
+    manager.register(ProviderRegistration(
+        provider_id="deepseek", provider_class=_Provider,
+        display_name="DeepSeek", api_key_env="DEEPSEEK_API_KEY",
+        base_url_setting="deepseek_base_url"))
+
+    class _AI:
+        def __init__(self):
+            self.manager = manager
+
+        def provider_state(self, provider_id):
+            return manager.get_state(provider_id)
+
+        def available_models(self):
+            return manager.list_models("deepseek")
+
+        def check_provider(self, provider_id):
+            return {"ok": False, "error": "no_api_key"}
+
+    return AppServices(
+        session_factory=session_factory,
+        settings=SimpleNamespace(default_model="deepseek-flash"),
+        ai_service=_AI(), environ=dict(environ or {}),
+        credential_store=store), manager, store
+
+
+def test_models_page_saves_a_key_and_the_page_reports_it_saved(
+        app, session_factory, tmp_path):
+    services, manager, store = _key_services(session_factory, tmp_path)
+    page = ModelsPage(services)
+    try:
+        assert "未配置" in page.key_label.text()
+        assert page.btn_save_key.isEnabled() is True
+        assert page.btn_clear_key.isEnabled() is False
+        assert "尚未配置" in page.key_hint.text()
+        page.key_edit.setText("sk-ui-test-0123456789")
+        page._save_key_clicked()
+        assert store.has_key("deepseek") is True
+        assert page.key_edit.text() == ""           # value not kept
+        assert "已配置（值不显示）" in page.key_label.text()
+        assert page.btn_clear_key.isEnabled() is True
+        assert "本应用保存的 Key" in page.key_hint.text()
+        assert "已保存" in page.hint.text()
+        # Hot reload happened through the real manager.
+        assert manager.has_instance("deepseek") is False
+        assert manager.get_instance("deepseek").api_key \
+            == "sk-ui-test-0123456789"
+    finally:
+        page.close()
+
+
+def test_models_page_save_rejects_a_bad_key_without_storing_it(
+        app, session_factory, tmp_path):
+    services, _manager, store = _key_services(session_factory, tmp_path)
+    page = ModelsPage(services)
+    try:
+        page.key_edit.setText("sk has a space")
+        page._save_key_clicked()
+        assert store.stored_keys() == {}
+        assert "失败" in page.hint.text()
+        assert "key_has_whitespace" in page.hint.text()
+        assert "sk has a space" not in page.hint.text()
+        assert page.key_edit.text() == ""
+    finally:
+        page.close()
+
+
+def test_models_page_password_field_does_not_echo(
+        app, session_factory, tmp_path):
+    from PySide6.QtWidgets import QLineEdit
+
+    services, _manager, _store = _key_services(session_factory, tmp_path)
+    page = ModelsPage(services)
+    try:
+        assert page.key_edit.echoMode() == QLineEdit.Password
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize("blank", ["", " ", "    ", "\t", "\n", " \t \n\t "],
+                         ids=["empty", "one-space", "spaces", "tab",
+                              "newline", "mixed"])
+def test_models_page_treats_a_blank_environment_as_not_configured(
+        app, session_factory, tmp_path, blank):
+    services, manager, _store = _key_services(
+        session_factory, tmp_path, {"DEEPSEEK_API_KEY": blank})
+    page = ModelsPage(services)
+    try:
+        assert "未配置" in page.key_label.text()
+        assert "尚未配置" in page.key_hint.text()
+        assert page.btn_clear_key.isEnabled() is False
+        assert manager.get_state("deepseek").value == "not_configured"
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize("blank", ["", " ", "    ", "\t", "\n", " \t \n\t "],
+                         ids=["empty", "one-space", "spaces", "tab",
+                              "newline", "mixed"])
+def test_models_page_uses_the_saved_key_behind_a_blank_environment(
+        app, session_factory, tmp_path, blank):
+    services, manager, store = _key_services(
+        session_factory, tmp_path, {"DEEPSEEK_API_KEY": blank})
+    store.save("deepseek", "sk-ui-blank-0123456789")
+    page = ModelsPage(services)
+    try:
+        assert "已配置（值不显示）" in page.key_label.text()
+        assert "本应用保存的 Key" in page.key_hint.text()
+        assert "环境变量" not in page.key_hint.text()
+        assert page.btn_clear_key.isEnabled() is True
+        assert services.api_key_source("deepseek") == "saved"
+        assert manager.get_instance("deepseek").api_key \
+            == "sk-ui-blank-0123456789"
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize("blank", ["", " ", "\t", " \t \n"])
+def test_a_check_behind_a_blank_environment_names_the_saved_key(
+        app, session_factory, tmp_path, blank):
+    services, manager, store, _err = _probe_services(
+        session_factory, tmp_path, [{"ok": True, "transport": "http"}],
+        environ={"DEEPSEEK_API_KEY": blank})
+    store.save("deepseek", "sk-ui-blank-0123456789")
+    page = ModelsPage(services)
+    try:
+        page._check_clicked()
+        assert _pump(app, lambda: page.btn_check.isEnabled()
+                     and page.connection_table.rowCount() > 0)
+        assert _table_rows(page)["本次使用的 Key 来源"] == "本应用已保存"
+        assert services.api_key_source("deepseek") == "saved"
+        assert manager.get_instance("deepseek").api_key \
+            == "sk-ui-blank-0123456789"
+        assert "sk-ui-blank" not in page.hint.text()
+    finally:
+        page.close()
+
+
+def test_models_page_shows_environment_key_has_priority(
+        app, session_factory, tmp_path):
+    services, _manager, _store = _key_services(
+        session_factory, tmp_path, {"DEEPSEEK_API_KEY": "sk-env-0123456789"})
+    page = ModelsPage(services)
+    try:
+        assert "已配置（值不显示）" in page.key_label.text()
+        assert "环境变量" in page.key_hint.text()
+        assert "sk-env-0123456789" not in page.key_hint.text()
+        assert page.btn_clear_key.isEnabled() is False
+    finally:
+        page.close()
+
+
+def test_models_page_clear_saved_key(app, session_factory, tmp_path,
+                                     monkeypatch):
+    asked = []
+    monkeypatch.setattr(
+        QMessageBox, "question",
+        staticmethod(lambda *args, **kwargs: (
+            asked.append(args), QMessageBox.Yes)[1]))
+    services, _manager, store = _key_services(session_factory, tmp_path)
+    store.save("deepseek", "sk-ui-test-0123456789")
+    page = ModelsPage(services)
+    try:
+        assert page.btn_clear_key.isEnabled() is True
+        page._clear_key_clicked()
+        assert asked                          # asked for confirmation
+        assert store.has_key("deepseek") is False
+        assert "未配置" in page.key_label.text()
+        assert "已清除" in page.hint.text()
+        assert page.btn_clear_key.isEnabled() is False
+    finally:
+        page.close()
+
+
+def test_models_page_clear_declined_keeps_the_key(
+        app, session_factory, tmp_path, monkeypatch):
+    monkeypatch.setattr(QMessageBox, "question",
+                        staticmethod(lambda *args, **kwargs: QMessageBox.No))
+    services, _manager, store = _key_services(session_factory, tmp_path)
+    store.save("deepseek", "sk-ui-test-0123456789")
+    page = ModelsPage(services)
+    try:
+        page._clear_key_clicked()
+        assert store.has_key("deepseek") is True
+        assert page.btn_clear_key.isEnabled() is True
+    finally:
+        page.close()
+
+
+def test_models_page_saving_switch_off_disables_the_controls(
+        app, session_factory, tmp_path):
+    services, _manager, _store = _key_services(
+        session_factory, tmp_path, {"AI_SAVE_API_KEY": "0"})
+    page = ModelsPage(services)
+    try:
+        assert page.key_edit.isEnabled() is False
+        assert page.btn_save_key.isEnabled() is False
+        assert page.btn_clear_key.isEnabled() is False
+        assert "AI_SAVE_API_KEY" in page.key_hint.text()
+    finally:
+        page.close()
+
+
+
+# ----------------------------------------------------------------------
+# Models page: connectivity check and the key source (P1.3-B)
+# ----------------------------------------------------------------------
+class _ProbeAI:
+    """A real-manager stand-in whose probe answers from a scripted list.
+
+    The manager itself is the one ``_key_services`` built, so the source
+    question is answered by real resolution (env > saved > none).
+    """
+
+    def __init__(self, manager, answers):
+        self.manager = manager
+        self.answers = list(answers)
+        self.asked = []
+
+    def provider_state(self, provider_id):
+        return self.manager.get_state(provider_id)
+
+    def available_models(self):
+        return self.manager.list_models("deepseek")
+
+    def check_provider(self, provider_id):
+        self.asked.append(provider_id)
+        answer = self.answers.pop(0) if self.answers else {"ok": True}
+        if isinstance(answer, BaseException):
+            # What the real manager does first: it needs an instance.
+            self.manager.get_instance(provider_id)
+            raise answer
+        return self.manager._stamp_key_source(provider_id, dict(answer))
+
+
+def _probe_services(session_factory, tmp_path, answers, environ=None):
+    from app.core.exceptions import ProviderError
+
+    services, manager, store = _key_services(session_factory, tmp_path,
+                                             environ)
+    services.ai_service = _ProbeAI(manager, answers)
+    return services, manager, store, ProviderError
+
+
+def _table_rows(page):
+    return {row[0]: row[1] for row in _cells(page.connection_table)}
+
+
+def test_a_check_names_the_saved_key_source(app, session_factory, tmp_path):
+    services, _manager, store, _err = _probe_services(
+        session_factory, tmp_path, [{"ok": True, "transport": "http",
+                                     "models": ["deepseek-chat"]}])
+    store.save("deepseek", "sk-ui-check-0123456789")
+    page = ModelsPage(services)
+    try:
+        assert "本应用保存的 Key" in page.key_hint.text()
+        page._check_clicked()
+        assert _pump(app, lambda: page.btn_check.isEnabled()
+                     and page.connection_table.rowCount() > 0)
+        assert _table_rows(page)["本次使用的 Key 来源"] == "本应用已保存"
+        assert "连通性检查完成" in page.hint.text()
+        assert "本应用已保存" in page.hint.text()
+        assert "sk-ui-check" not in page.hint.text()
+        assert "sk-ui-check" not in page.key_hint.text()
+    finally:
+        page.close()
+
+
+def test_a_check_names_the_environment_source_and_it_wins(
+        app, session_factory, tmp_path):
+    services, manager, store, _err = _probe_services(
+        session_factory, tmp_path, [{"ok": False, "error": "unauthorized",
+                                     "transport": "http"}],
+        environ={"DEEPSEEK_API_KEY": "sk-env-check-0123456789"})
+    store.save("deepseek", "sk-ui-check-0123456789")
+    page = ModelsPage(services)
+    try:
+        page._check_clicked()
+        assert _pump(app, lambda: page.btn_check.isEnabled()
+                     and page.connection_table.rowCount() > 0)
+        rows = _table_rows(page)
+        assert rows["本次使用的 Key 来源"] == "环境变量（优先级最高）"
+        assert rows["错误码"] == "unauthorized"
+        # The source the row names is the one the manager would resolve.
+        assert services.api_key_source("deepseek") == "env"
+        assert manager.get_instance("deepseek").api_key \
+            == "sk-env-check-0123456789"
+        assert "sk-env-check" not in page.hint.text()
+    finally:
+        page.close()
+
+
+def test_a_provider_that_cannot_be_built_is_reported_as_a_failed_row(
+        app, session_factory, tmp_path):
+    from app.core.exceptions import ProviderError
+
+    services, _manager, _store, _err = _probe_services(
+        session_factory, tmp_path, [ProviderError("provider is not usable")])
+    page = ModelsPage(services)
+    try:
+        assert "未配置" in page.key_label.text()
+        page._check_clicked()
+        assert _pump(app, lambda: page.btn_check.isEnabled()
+                     and page.connection_table.rowCount() > 0)
+        rows = _table_rows(page)
+        assert rows["deepseek 连通性"] == "失败"
+        assert rows["错误码"] == "not_configured"
+        assert rows["本次使用的 Key 来源"] == "未配置"
+        assert "未使用 API Key" in page.hint.text()
+        assert "is not usable" not in page.hint.text()
+    finally:
+        page.close()
+
+
+def test_a_failed_check_never_touches_the_saved_key(
+        app, session_factory, tmp_path):
+    services, manager, store, _err = _probe_services(
+        session_factory, tmp_path, [{"ok": False, "error": "server_error",
+                                     "transport": "http"}])
+    store.save("deepseek", "sk-ui-check-0123456789")
+    path = store.path
+    before = path.read_bytes()
+    page = ModelsPage(services)
+    try:
+        page._check_clicked()
+        assert _pump(app, lambda: page.btn_check.isEnabled()
+                     and page.connection_table.rowCount() > 0)
+        assert store.has_key("deepseek") is True
+        assert path.read_bytes() == before
+        assert services.api_key_source("deepseek") == "saved"
+        assert "已配置（值不显示）" in page.key_label.text()
+        assert page.btn_clear_key.isEnabled() is True
+        # The same saved key is what the next use resolves again.
+        assert manager.get_instance("deepseek").api_key \
+            == "sk-ui-check-0123456789"
+    finally:
+        page.close()
+
+
+def test_the_key_controls_are_frozen_while_a_check_runs(
+        app, session_factory, tmp_path):
+    import threading
+
+    release = threading.Event()
+    services, _manager, store, _err = _probe_services(
+        session_factory, tmp_path, [{"ok": True}])
+    store.save("deepseek", "sk-ui-check-0123456789")
+    original = services.ai_service.check_provider
+
+    def slow(provider_id):
+        release.wait(20.0)
+        return original(provider_id)
+
+    services.ai_service.check_provider = slow
+    page = ModelsPage(services)
+    try:
+        page._check_clicked()
+        assert page.btn_check.isEnabled() is False
+        assert page.btn_refresh.isEnabled() is False
+        assert page.provider_combo.isEnabled() is False
+        assert page.key_edit.isEnabled() is False
+        assert page.btn_save_key.isEnabled() is False
+        assert page.btn_clear_key.isEnabled() is False
+        # A second click is refused without starting a second probe.
+        page._check_clicked()
+        assert "正在执行" in page.hint.text()
+    finally:
+        release.set()
+        assert _pump(app, lambda: page.btn_check.isEnabled()
+                     and page.connection_table.rowCount() > 0)
+        assert page.btn_save_key.isEnabled() is True
+        assert page.btn_clear_key.isEnabled() is True
+        assert len(services.ai_service.asked) == 1
+        page.close()
+
+
+def test_a_save_suggests_the_check_and_names_the_source_that_will_be_used(
+        app, session_factory, tmp_path):
+    services, _manager, _store, _err = _probe_services(
+        session_factory, tmp_path, [{"ok": True}])
+    page = ModelsPage(services)
+    try:
+        page.key_edit.setText("sk-ui-check-0123456789")
+        page._save_key_clicked()
+        assert "检查连通性" in page.hint.text()
+        assert "本应用已保存" in page.hint.text()
+        assert "sk-ui-check" not in page.hint.text()
+
+        page._check_clicked()
+        assert _pump(app, lambda: page.btn_check.isEnabled()
+                     and page.connection_table.rowCount() > 0)
+        assert _table_rows(page)["本次使用的 Key 来源"] == "本应用已保存"
+    finally:
+        page.close()
+
+
+def test_after_a_save_the_probe_uses_and_reports_the_saved_key(
+        app, session_factory, tmp_path):
+    """Hot reload and the displayed source agree, end to end."""
+    from app.ai.credential_store import effective_api_key
+
+    services, manager, store, _err = _probe_services(
+        session_factory, tmp_path, [{"ok": True}])
+
+    def probe(provider_id):
+        # Exactly what a real provider is built with.
+        manager._seen = effective_api_key(
+            provider_id, manager._environ, "DEEPSEEK_API_KEY",
+            manager.credential_store,
+            allow_saved=manager.allow_saved_credentials)
+        return {"ok": True}
+
+    services.ai_service.check_provider = probe
+    page = ModelsPage(services)
+    try:
+        assert services.api_key_source("deepseek") == "none"
+        page.key_edit.setText("sk-ui-check-0123456789")
+        page._save_key_clicked()
+        page._check_clicked()
+        assert _pump(app, lambda: page.btn_check.isEnabled()
+                     and page.connection_table.rowCount() > 0)
+        assert manager._seen == "sk-ui-check-0123456789"
+        assert _table_rows(page)["本次使用的 Key 来源"] == "本应用已保存"
+        assert page.key_label.text().count("已配置（值不显示）") == 1
+        assert store.has_key("deepseek") is True
     finally:
         page.close()
