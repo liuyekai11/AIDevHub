@@ -16,11 +16,14 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 
-from ..adapter_base import TechStack
+from ..adapter_base import (ProjectStack, TechStack, decode_entry_points,
+                            encode_entry_points,
+                            project_stack_from_evidence)
 from .manifest_files import (
     DEFAULT_MAX_BYTES,
     ManifestReader,
     load_ini,
+    reader_for,
     load_requirements,
     load_toml,
     split_requirement,
@@ -72,28 +75,58 @@ class PythonAdapter:
         self._max_bytes = max_bytes
 
     # ------------------------------------------------------------------
-    def identify(self, path: str) -> bool:
+    def identify(self, path: str,
+                 reader: Optional[ManifestReader] = None) -> bool:
         """True when Python packaging metadata is present under ``path``."""
-        return bool(self._manifest_dirs(path))
+        return bool(self._manifest_dirs(path, reader))
 
-    def stack(self, path: str) -> List[TechStack]:
+    def stack(self, path: str,
+              reader: Optional[ManifestReader] = None) -> List[TechStack]:
         """One entry per directory that holds Python packaging metadata."""
+        return self._analyse(path, reader)
+
+    def detect_project_stack(self, path: str, reader: Optional[ManifestReader]
+                             = None) -> Optional[ProjectStack]:
+        """The root-most Python stack as a :class:`ProjectStack`."""
+        stacks = self._analyse(path, reader)
+        return project_stack_from_evidence(stacks,
+                                           decode_entry_points(stacks))
+
+    # ------------------------------------------------------------------
+    def _analyse(self, path: str,
+                 shared: Optional[ManifestReader] = None) -> List[TechStack]:
+        """Parse every Python manifest directory once, build both views."""
         stacks: List[TechStack] = []
-        for directory, reader, candidates in self._manifest_dirs(path):
-            stack = self._stack_for(directory, reader, candidates)
+        for directory, reader, files in self._manifest_dirs(path, shared):
+            pyproject = self._toml(reader, files.get("pyproject.toml"))
+            stack = self._stack_for(directory, reader, files, pyproject)
             if stack is not None:
                 stacks.append(stack)
         return stacks
 
+    @staticmethod
+    def _toml(reader: ManifestReader, path: Optional[Path]
+              ) -> Optional[Dict[str, Any]]:
+        """``load_toml`` on the reader's text, through the reader's cache."""
+        text = reader.read_text(path)
+        if text is not None:
+            reader.remember(path, text)
+        return load_toml(text)
+
     # ------------------------------------------------------------------
-    def _manifest_dirs(self, path: str):
+    def _manifest_dirs(self, path: str,
+                       shared: Optional[ManifestReader] = None):
         """(directory, reader, {name: absolute path}) for each Python manifest dir."""
-        from .layout import candidate_directories
+        from .layout import candidate_directories, module_roots
 
         found = []
-        # One reader for the whole run: its root is the project root, so
-        # evidence paths and ``module`` are relative to the project.
-        reader = ManifestReader(path, max_bytes=self._max_bytes)
+          # One reader for the whole run: its root is the project root, so
+        # evidence paths and ``module`` are relative to the project. A
+        # caller-supplied reader over the same root is used as is, so what
+        # identify() parsed lands in its cache and the verdict reads it
+        # back instead of opening the manifest again; a reader over another
+        # root is still read through, never written into.
+        reader = reader_for(path, shared, self._max_bytes)
         for directory in candidate_directories(path):
             files: Dict[str, Path] = {}
             for name in ("pyproject.toml", "setup.py", "setup.cfg", "Pipfile",
@@ -103,20 +136,24 @@ class PythonAdapter:
                     files[name] = located
             if files:
                 found.append((directory, reader, files))
+        reader.module_roots(module_roots(reader.root,
+                                         [directory for directory, _, _
+                                          in found]))
         return found
 
     def _stack_for(self, directory: Path, reader: ManifestReader,
-                   files: Dict[str, Path]) -> Optional[TechStack]:
-        pyproject = load_toml(reader.read_text(files.get("pyproject.toml")))
-        setup_cfg = load_ini(reader.read_text(files.get("setup.cfg")))
-        pipfile = load_ini(reader.read_text(files.get("Pipfile")))
+                   files: Dict[str, Path],
+                   pyproject: Optional[Dict[str, Any]]
+                   ) -> Optional[TechStack]:
+        setup_cfg = load_ini(reader.text(files.get("setup.cfg")))
+        pipfile = load_ini(reader.text(files.get("Pipfile")))
 
         dependencies: Set[str] = set()
         requirements_evidence = []
         for name in REQUIREMENTS_FILES:
             if name in files:
                 dependencies.update(
-                    load_requirements(reader.read_text(files[name])))
+                    load_requirements(reader.text(files[name])))
                 requirements_evidence.append(reader.relative(files[name]))
         if pipfile:
             for section in ("packages", "dev-packages"):
@@ -154,8 +191,33 @@ class PythonAdapter:
             package_manager=package_manager,
             version=version,
             module=_module_of(directory, reader.root),
-            tools=tools,
+            # The declared script names travel with the entry (encoded in
+            # ``tools``) so ``detect_project_stack`` reuses them without a
+            # second parse and without changing the stored JSON layout.
+            tools=_with_entry_points(tools, _scripts(pyproject)),
         )
+
+
+def _scripts(pyproject: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """``[project.scripts]`` and Poetry's ``[tool.poetry.scripts]``, merged."""
+    if not pyproject:
+        return {}
+    scripts: Dict[str, Any] = {}
+    project = pyproject.get("project")
+    if isinstance(project, dict) and isinstance(project.get("scripts"), dict):
+        scripts.update(project["scripts"])
+    poetry = (pyproject.get("tool") or {}).get("poetry")
+    if isinstance(poetry, dict) and isinstance(poetry.get("scripts"), dict):
+        scripts.update(poetry["scripts"])
+    return scripts
+
+
+def _with_entry_points(tools: List[str],
+                       scripts: Dict[str, Any]) -> List[str]:
+    """``tools`` plus the encoded script names, when any are declared."""
+    if not scripts:
+        return tools
+    return sorted(set(tools) | {encode_entry_points(list(scripts))})
 
 
 # ----------------------------------------------------------------------

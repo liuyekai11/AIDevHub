@@ -64,9 +64,38 @@ from pathlib import Path
 from typing import Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 from ..core.paths import case_insensitive_fs, normalise_project_path
-from .scanner import CODE_EXTENSIONS, DEFAULT_IGNORE_DIRS
+from .scanner import CODE_EXTENSIONS
 
-FILE_ACCESS_VERSION = "1.1"
+FILE_ACCESS_VERSION = "1.2"
+
+#: Directories the assistant may never read, search or write in.
+#:
+#: This is an *access* rule, separate from the scanner's list
+#: (:data:`~app.projects.scanner.SCAN_IGNORE_DIRS`). The scanner skips build
+#: output such as ``dist/`` or ``vendor/`` to spend its budget on the
+#: project's own files; the assistant, which asks for one named path at a
+#: time, must still be able to read a vendored source file the user points
+#: it to. So the access rules grow only when a directory is a sandbox or a
+#: lock store, never because the scanner learned a new name.
+#:
+#: The entries are exactly the scanner's original rules (the set in force
+#: before P1.4-B-β), kept here so this list no longer depends on the
+#: scanner's module at all.
+DEFAULT_IGNORE_DIRS: Tuple[str, ...] = (
+    ".git",
+    ".vs",
+    "node_modules",
+    ".venv",
+    "venv",
+    "Library",
+    "Temp",
+    "Obj",
+    "Build",
+    "Builds",
+    "Logs",
+    "__pycache__",
+    ".pytest_cache",
+)
 
 #: Single-file read ceiling. A source file above it is refused by
 #: :meth:`ProjectFileAccess.read_text`, not silently cut: the caller is told
@@ -2109,6 +2138,7 @@ __all__ = [
     "CODE_PROJECT_ROOT_UNAVAILABLE",
     "CODE_SEARCH_BUDGET_EXHAUSTED",
     "CODE_SYMLINK_REJECTED",
+    "DEFAULT_IGNORE_DIRS",
     "DEFAULT_MAX_FILE_BYTES",
     "DEFAULT_MAX_SEARCH_BYTES",
     "DEFAULT_MAX_SEARCH_FILES",

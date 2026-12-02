@@ -14,6 +14,8 @@ import pytest
 from app.core.exceptions import ProjectError
 from app.projects.scanner import (
     DEFAULT_IGNORE_DIRS,
+    SCAN_IGNORE_DIRS,
+    SCANNER_EXTRA_IGNORE_DIRS,
     ProjectScanner,
     ScanBudget,
     ScanPathError,
@@ -326,7 +328,9 @@ def test_default_ignore_dirs_are_skipped(tmp_path):
                                       "Library", "Temp", "Obj", "Build",
                                       "Builds", "Logs", "__pycache__",
                                       ".pytest_cache", "venv",
-                                      "NODE_MODULES"])
+                                      "NODE_MODULES", "dist", "target",
+                                      "bin", "vendor", "UserSettings",
+                                      "coverage", ".next", ".nuxt"])
 def test_each_ignore_dir_skipped(tmp_path, dir_name):
     root = tmp_path / "proj"
     root.mkdir()
@@ -336,6 +340,23 @@ def test_each_ignore_dir_skipped(tmp_path, dir_name):
 
     assert result.files_scanned == 0
     assert dir_name in result.ignored_dirs
+
+
+def test_scanner_extra_names_are_skipped_too(tmp_path):
+    # The scanner's own list is the original rules plus the design §3.2
+    # additions; the loop reads the constant so a later name is covered
+    # without another hand-written case.
+    root = tmp_path / "proj"
+    root.mkdir()
+    _write(root / "main.py", b"1")
+    for name in SCANNER_EXTRA_IGNORE_DIRS:
+        _write(root / name / "deep" / "junk.py", b"ignored")
+
+    result = ProjectScanner().scan(str(root))
+
+    assert result.files_scanned == 1
+    assert SCAN_IGNORE_DIRS == DEFAULT_IGNORE_DIRS + SCANNER_EXTRA_IGNORE_DIRS
+    assert set(result.ignored_dirs) >= set(SCANNER_EXTRA_IGNORE_DIRS)
 
 
 # ----------------------------------------------------------------------

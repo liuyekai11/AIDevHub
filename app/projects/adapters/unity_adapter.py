@@ -20,8 +20,9 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from ..adapter_base import TechStack
-from .manifest_files import DEFAULT_MAX_BYTES, ManifestReader
+from ..adapter_base import (ProjectStack, TechStack,
+                            project_stack_from_evidence)
+from .manifest_files import DEFAULT_MAX_BYTES, ManifestReader, reader_for
 
 UNITY_VERSION_RE = re.compile(r"m_EditorVersion:\s*(\S+)")
 UNITY_VERSION_WITH_REVISION_RE = re.compile(
@@ -58,22 +59,39 @@ class UnityAdapter:
         self._max_bytes = max_bytes
 
     # ------------------------------------------------------------------
-    def identify(self, path: str) -> bool:
-        return self._analyse(path)[0] is not None
+    def identify(self, path: str,
+                 reader: Optional[ManifestReader] = None) -> bool:
+        return self._analyse(path, reader)[0] is not None
 
-    def stack(self, path: str) -> List[TechStack]:
-        stack, _errors = self._analyse(path)
+    def stack(self, path: str,
+              reader: Optional[ManifestReader] = None) -> List[TechStack]:
+        stack, _errors = self._analyse(path, reader)
         return [stack] if stack is not None else []
 
-    # ------------------------------------------------------------------
-    def _analyse(self, path: str
-                 ) -> Tuple[Optional[TechStack], List[str]]:
-        from .layout import candidate_directories
+    def detect_project_stack(self, path: str, reader: Optional[ManifestReader]
+                             = None) -> Optional[ProjectStack]:
+        """The Unity stack as a :class:`ProjectStack`.
 
-        reader = ManifestReader(path, max_bytes=self._max_bytes)
+        A Unity project declares no script entry points that the manifests
+        record, so ``entry_points`` is empty; the editor version stays in
+        the stack's ``version`` and is never reported as a Python version.
+        """
+        return project_stack_from_evidence(self.stack(path, reader))
+
+    # ------------------------------------------------------------------
+    def _analyse(self, path: str,
+                 shared: Optional[ManifestReader] = None
+                 ) -> Tuple[Optional[TechStack], List[str]]:
+        from .layout import candidate_directories, module_roots
+
+        #         # A caller-supplied reader over the same root is used as is, so
+        # ProjectVersion.txt / manifest.json that identify() already parsed
+        # are read back from its cache, not opened a second time.
+        reader = reader_for(path, shared, self._max_bytes)
         for directory in candidate_directories(path):
             stack, errors = self._analyse_directory(directory, reader)
             if stack is not None:
+                reader.module_roots(module_roots(reader.root, [directory]))
                 return stack, errors
         return None, []
 
@@ -105,7 +123,7 @@ class UnityAdapter:
 
         version: Optional[str] = None
         if version_path is not None:
-            text = reader.read_text(version_path)
+            text = reader.text(version_path)
             if text is None:
                 errors.append("ProjectVersion.txt could not be read")
             else:

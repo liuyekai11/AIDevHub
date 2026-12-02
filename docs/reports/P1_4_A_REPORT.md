@@ -1,228 +1,168 @@
-# P1.4-A 报告：Project Context Manager 数据层与协议
+# P1.4-A 交付报告：数据层与协议
 
-日期：2026-11-05
-分支：`feature/p1.3-provider-manager`（本地，未推送）
-基线提交：`9b96752c85c31576f3f6e678969fa9df6de14547`（P1.3-C/C1 提交）
+日期：2026-11-26　分支：`feature/p1.3-provider-manager`　基线提交：`f36856c`（未提交、未推送）
+
+本轮范围：P1.4 架构设计（`docs/tasks/P1_4_PROJECT_CONTEXT_MANAGER.md`）第一批——数据层与协议。**未开始 P1.4-B/C。**
 
 ---
 
-## 1. 开发前 Git 检查结果
+## 1. 与任务书的关键差异（请先读）
 
-开发现场执行的只读检查（未执行任何 Git 写操作）：
+任务书假设 P1.4-A 需要“从零实现”，但读代码后发现**绝大部分功能在 P1.4-B/B1–B5 已随其他轮次落地**（`DEVELOPMENT_STATUS.md` 记录 P1.4-A/B/B1–B5 均已完成）：
 
-| 检查 | 命令 | 结果 |
-| --- | --- | --- |
-| 当前分支 | `git branch --show-current` | `feature/p1.3-provider-manager` |
-| HEAD | `git rev-parse HEAD` | `9b96752c85c31576f3f6e678969fa9df6de14547` |
-| 最近提交 | `git log -1 --oneline` | `9b96752 P1.3-C/C1 提交` |
-| 工作区 | `git status --short` | 空（无未保存改动） |
-| 暂存区 | `git diff --cached --stat` | 空（无遗留暂存） |
-| stash | `git stash list` | `stash@{0}: On feature/p1.3-provider-manager: 1.3 finsh`（保留，未触碰） |
-| 基线测试 | `pytest -q` | 89 passed |
+| 任务书要求 | 代码现状（`f36856c`） | 本轮处理 |
+|---|---|---|
+| `Project` 增加 `project_type/created_at/updated_at/last_scan_at` | 已存在（另有 `archived_at`、`path_key`） | 不重复添加 |
+| 新增四张子表并挂 `project_id` | 已存在 | 不重复创建 |
+| Profile 每项目一条 | 已存在（`project_id UNIQUE`） | 不重复 |
+| Git Snapshot 每项目保留最近 10 条 | 已存在（`MAX_SNAPSHOTS_PER_PROJECT = 10`） | 不重复 |
+| `path` 唯一约束 | 已有 `path_key UNIQUE`（跟随文件系统大小写行为） | 见 §3.3 |
+| `init_db(engine=None)`，默认行为不变 | 已存在 | 不重复 |
+| 旧版 projects 表幂等迁移 | 已存在（`_PROJECT_COLUMNS_ADDED` + `path_key` 检查-重建） | 不重复 |
+| `ProjectContextError`/`ProjectPathViolation`/`ScanBudgetExceeded` | 不存在 | **本轮新增** |
+| 注册顺序 `detect(path)` 返回首个 Adapter | 已有 `detect()` 返回全部栈（被多处使用） | 新增 `identify()`/`project_stack()`，保留 `detect()` 语义 |
+| 设计版 `TechStack`（language/framework/…） | 已有同名 `TechStack`（多条目记录，服务/UI/测试大量使用） | 新增独立 `ProjectStack`，见 §3.2 |
+| Profile/GitSnapshot/ScanRun 的设计 §4 字段 | 缺失 | **本轮新增**（模型 + 幂等迁移） |
+| Knowledge 组合唯一 `(project_id, kind, title)` | **缺失**，注释明确“同标题可重复” | **本轮新增**（模型、迁移、服务/GUI 行为） |
 
-结论：P1.3-C/C1 已进入历史，工作区干净，未切换分支，未处理 stash。检查通过后才开始开发。
+因此本轮是**补设计缺口**，而不是重写数据层。
 
-## 2. 修改和新增文件
+## 2. 新增 / 修改文件
 
-修改：
+| 文件 | 类型 | 内容 |
+|---|---|---|
+| `app/core/exceptions.py` | 改 | `ProjectContextError(ProjectError, ValueError)`、`ProjectPathViolation`、`ScanBudgetExceeded`、`ProjectKnowledgeConflictError`（迁移专用，带 `conflicts`）、`DuplicateProjectKnowledgeError`（服务/DB 唯一冲突） |
+| `app/database/models.py` | 改 | `ProjectKnowledge` 组合唯一 `uq_project_knowledge_title`；`ProjectProfile` + `file_stats_json/entry_points_json/truncated/scanned_at`；`ProjectGitSnapshot` + `commits_json`；`ProjectScanRun` + `adapter`；`Project.path` 处注明不加 raw-path UNIQUE 的原因 |
+| `app/database/database.py` | 改 | `_CHILD_COLUMNS_ADDED` 幂等加列；`find_knowledge_conflicts()`（只读）；`_rebuild_knowledge()`；`migrate()` 接入（create_all 之后执行，失败整体回滚） |
+| `app/projects/adapter_base.py` | 改 | `ProjectStack` dataclass（`to_dict`/`from_dict`）+ 协议方法 `detect_stack()`；`STACK_SCHEMA_VERSION`；`__all__` 更新 |
+| `app/projects/registry.py` | 改 | `identify(path)`：按注册顺序返回首个识别成功的 adapter 或 `None`；`project_stack(path)`：返回 `(adapter, ProjectStack|None)` 或 `None`；`detect()` 不变 |
+| `app/projects/__init__.py` | 改 | 导出 `ProjectStack` |
+| `app/projects/repositories.py` | 改 | `KnowledgeRepository.find()`；create/update 把本表唯一冲突转为 `DuplicateProjectKnowledgeError`（其它完整性错误原样抛出） |
+| `app/projects/service.py` | 改 | `create_knowledge` 先查重（可读错误），DB 约束兜底并发；`update_knowledge` 改名为已存在的 (type,title) 时拒绝 |
+| `app/ui/presenters.py` | 改 | 错误码 `DuplicateProjectKnowledgeError` 的中文标签与建议 |
+| `app/ui/projects_page.py` | 改 | `_report()` 在存在建议时追加建议行（该建议表此前未在项目页使用） |
+| `tests/test_p1_4_a_database.py` | 新增 | 17 项（§4） |
+| `tests/test_p1_4_a_protocol.py` | 新增 | 18 项（§4） |
+| `tests/test_project_repositories.py` | 改 | 原 `test_knowledge_allows_same_title_twice` 与设计冲突 → 改写为“同 (type,title) 被拒绝”（见 §5），新增 5 项 |
+| `tests/test_projects_page_knowledge.py` | 改 | 新增 2 项 GUI 用例（重复被拒、不同类型可重复） |
+| `docs/reports/P1_4_A_REPORT.md` | 改 | 覆盖此前的 P1.4-A 阶段报告（见 §1，功能已由其前后轮次落地），内容为本轮实测结果 |
 
-| 文件 | 内容 |
-| --- | --- |
-| `app/database/models.py` | 重写。`Project` 扩展；新增 4 张子表模型；`utcnow()`；`MAX_SNAPSHOTS_PER_PROJECT = 10` |
-| `app/database/database.py` | 重写。引擎工厂 `create_engine_for()`、外键 PRAGMA 连接事件、显式 `migrate()`、可注入 `init_db()` |
-| `app/database/__init__.py` | 重新导出引擎、会话、迁移与全部模型 |
-| `app/core/exceptions.py` | 新增 `ProjectError` / `ProjectNotFoundError` / `ProjectDataIsolationError` |
-| `app/projects/adapter_base.py` | 仅更新 docstring 与 `__all__`；协议签名未变，**未新增 `stack()`** |
-| `app/projects/__init__.py` | 导出 context 类型、Adapter、Repository、Service |
-| `tests/test_database.py` | **按指令重写**为临时数据库测试，不再访问 `data/ai_dev_hub.db` |
+**未改**：`app/ai/**`、依赖清单、`.env`、`data/`、`_probe_wire.py`、`docs/reports/_r18_reachpath_enumerator.py`、stash。未新增第三方依赖。未实现：目录扫描器、三个具体 Adapter（未新增 `detect_stack` 实现，返回 `None`）、Git Context、`ProjectContextService` 新服务、Knowledge CRUD 新服务、ContextBuilder、Isolation、GUI 新页面。
 
-新增：
+## 3. 设计文档与代码不一致处的处理
 
-| 文件 | 内容 |
-| --- | --- |
-| `app/projects/context.py` | 枚举、5 个冻结 dataclass、`sanitize_remote_url()` |
-| `app/projects/repositories.py` | 5 个 Repository，全部按 `project_id` 隔离 |
-| `app/projects/service.py` | `ProjectService`（生命周期）、`ProjectContextService`（上下文数据） |
-| `tests/conftest.py` | 每用例独立 Engine / SessionFactory / Session，结束 dispose |
-| `tests/test_database_migration.py` | 13 项：建表、幂等、旧库迁移、外键、注入 |
-| `tests/test_project_service.py` | 19 项：注册、归档/恢复、永久删除确认保护 |
-| `tests/test_project_repositories.py` | 44 项：Profile / Knowledge / Snapshot / ScanRun / 脱敏 / 隔离 |
+### 3.1 大多数 P1.4-A 功能已存在
 
-未改动：`app/ai/` 全部、`app/config`、`app/core/logging` 等 P1.3 Provider 核心。
+按任务书“先以现有代码为基准分析，不能直接重写模块”，已存在的部分不动，只补缺口。
 
-## 3. 数据库结构
+### 3.2 `TechStack` 命名冲突 → 新增 `ProjectStack`
 
-`projects`（扩展，保留原有 `id / name / path / enabled`）：
+设计 §3.3 的 `TechStack` 是“项目级单一判定”；代码里已有 `TechStack` 是 `detected_stack` 的**多条目**记录（`kind/name/evidence/tools/…`），被 service、context builder、UI 与数十个测试使用。重命名会破坏已验收功能，因此：
 
-| 列 | 类型 | 说明 |
-| --- | --- | --- |
-| id | INTEGER PK | |
-| name | VARCHAR(256) NOT NULL | |
-| path | VARCHAR(1024) NOT NULL | **不设 UNIQUE**（按最终决策） |
-| enabled | BOOLEAN NOT NULL DEFAULT 1 | 仅表示"是否参与扫描/上下文"，**不是归档标志** |
-| project_type | VARCHAR(32) NOT NULL DEFAULT 'unknown' | |
-| created_at / updated_at | DATETIME | |
-| last_scan_at | DATETIME NULL | |
-| archived_at | DATETIME NULL | 非空即已归档 |
+- 保留原 `TechStack` 不动；
+- 新增 `ProjectStack`（`language/framework/package_manager/python_version/entry_points/confidence`，默认 `None`/`[]`/`0.0`），并在 docstring 中写明两者区别。
 
-子表（均为 `project_id` 外键 → `projects.id`）：
+### 3.3 `detect` 语义冲突 → 新增 `identify` / `project_stack`
 
-| 表 | 关键列 | 约束 |
-| --- | --- | --- |
-| `project_profiles` | detected_stack / structure_summary / meta(JSON) | `project_id` **UNIQUE**，一对一 |
-| `project_knowledge` | knowledge_type / title / content | 无唯一约束（同标题可重复） |
-| `project_git_snapshots` | branch / commit_hash / status_summary / remote_url / captured_at | 无 |
-| `project_scan_runs` | status / files_scanned / total_bytes / truncated / error_message / started_at / finished_at | 无 |
+现有 `AdapterRegistry.detect(path) -> List[TechStack]`（全部 adapter、排序、容错）被 UI 与测试使用。设计要求的“按注册顺序返回第一个识别成功的 adapter”作为新方法提供：
 
-`system_config` 保持原样。Profile 是自动探测数据，Knowledge 是用户数据，两者物理分表，因此扫描/Profile 写入不可能覆盖用户记录。
+- `identify(path) -> adapter | None`；
+- `project_stack(path) -> (adapter, ProjectStack|None) | None`（adapter 没有 `detect_stack` 时第二项为 `None`；adapter 抛异常时记入 `errors` 并继续）。
 
-## 4. 迁移实现和兼容性
+两者都不因项目内容抛异常，与 `detect` 的容错语义一致。
 
-`migrate(engine)` 流程：
+### 3.4 `path UNIQUE` → 保持 `path_key UNIQUE`
 
-1. `inspect(engine).get_table_names()` 判断库是否为空库或旧库。
-2. 若 `projects` 已存在，用 `PRAGMA table_info(projects)` 求出缺失列，逐列 `ALTER TABLE projects ADD COLUMN ...`（带常量 DEFAULT / 可空）。
-3. `UPDATE projects SET created_at=COALESCE(created_at,:now), updated_at=COALESCE(...), project_type=COALESCE(project_type,'unknown'), enabled=COALESCE(enabled,1)` 回填旧行。
-4. `Base.metadata.create_all()` 只补建缺失的表，**不会改动已存在的表**。
-5. 返回本次实际执行的动作列表（如 `["projects.project_type", "table project_profiles"]`）；已是最新时返回 `[]`。
+设计 §4 要求 `path` 唯一；现有实现用 `path_key` 唯一（规范化路径，按真实文件系统大小写行为折叠）。加 raw-path UNIQUE 会与 `path_key` 规则冲突（同一目录两种大小写写法既有各自 `path` 又会映射到同一 `path_key`）。因此**不加 raw-path UNIQUE**，`path_key` 是注册唯一性规则，模型注释已说明。
 
-特性：
+### 3.5 Knowledge 的 `kind` 列名为 `knowledge_type`
 
-- **幂等**：连续多次 `migrate()` 第二次起返回 `[]`，数据为零行变化。
-- **不删库重建**：全程 `ALTER TABLE` + `CREATE TABLE IF NOT EXISTS` 语义，未出现任何 `DROP`。
-- **旧库兼容**：用 P1.3 形状的 `projects(name, path, enabled)` + 数据构造旧库，迁移后行数、名称、`enabled=1` 全部保留，新列被回填。
-- **外键**：`create_engine_for()` 在 `connect` 事件中执行 `PRAGMA foreign_keys=ON`，SQLAlchemy 每个连接（含连接池复用的新连接）都生效；未开启时插入孤儿 `project_knowledge` 会被拒绝。
-- **生产入口兼容**：模块级 `engine` / `SessionLocal` 仍按 `settings.database_path` 创建；`init_db()` 无参调用行为不变。
+设计写 `kind`，代码用 `knowledge_type`（服务、builder、UI 均读此名）。约束按设计语义加在 `(project_id, knowledge_type, title)`，命名为 `uq_project_knowledge_title`。
 
-## 5. 依赖注入设计
+## 4. 测试结果（真实运行）
 
-- `create_engine_for(database_path, *, echo=False) -> Engine`：唯一造引擎入口；`:memory:` 与文件路径都支持。
-- `init_db(engine=None, session_factory=None)`：两者均可注入；若传入 `session_factory`，其 `bind` 必须就是该 engine，否则抛 `ValueError`（防止"迁移 A 库、写入 B 库"）。
-- `ProjectService(session_factory=..., require_existing_path=True)`、`ProjectContextService(session_factory=...)`：仅依赖 sessionmaker，不读全局单例。
-- Repository 构造函数只接收 `Session`，**从不**自行开事务或建会话；提交/回滚由 Service 的 `session()` 上下文管理器负责。
-- 测试中两个独立 engine 互不影响（`test_init_db_accepts_injected_engine`），模块级 engine 与注入 engine 不是同一对象。
+### 4.1 P1.4-A 专项（全部使用 `tmp_path` 临时库或内存引擎，从未打开真实库）
 
-## 6. 项目生命周期规则
-
-| 操作 | 语义 |
-| --- | --- |
-| `register_project(path, name=None, project_type="unknown")` | `expanduser → resolve → is_dir`，规范化路径；同路径重复注册抛 `ProjectError` 且删除已有数据（提示中含现有 id 与归档状态）。默认名称取目录名 |
-| `archive_project(id)` | 写 `archived_at`，**不改 `enabled`**；幂等（重复归档保留首个时间戳）。归档是默认"删除"方式 |
-| `restore_project(id)` | 清空 `archived_at` |
-| `set_enabled(id, bool)` | 只影响"是否参与"，与归档互不干扰；已归档项目不会被 enabled 过滤重新显示 |
-| `permanently_delete_project(id, confirm)` | 必须 `confirm == "permanently_delete"`，否则抛 `ProjectError` 且**不删除任何数据**；确认后先删 knowledge / snapshots / scan_runs / profiles，再删 project，返回各表删除计数 |
-
-`enabled=False` 的项目默认仍出现在 `list_projects()` 中（仅 `enabled_only=True` 时过滤）；`list_projects()` 默认排除已归档，`include_archived=True` 才显示。
-
-## 7. 项目隔离实现
-
-- 所有子表查询/写入的 `WHERE` 都带 `project_id`（`get` / `update` / `delete` 使用 `id=... AND project_id=...` 复合条件）。
-- Service 层在绝大多数方法入口用 `_require()` 校验项目存在，不存在抛 `ProjectNotFoundError`。
-- 把 A 项目的记录 id 通过 B 项目的 `project_id` 去访问，会得到 `ProjectNotFoundError`，不会返回 A 的数据，也不会删改 A 的数据——`test_knowledge_isolated_between_projects`、`test_scan_run_isolated_between_projects`、`test_profile_is_isolated_between_projects` 均验证。
-- `ProjectDataIsolationError` 保留为后续层（ContextBuilder 等）使用，本阶段未抛出。
-- 永久删除 A 项目不影响 B 项目的任何数据（`test_archive_then_delete_keeps_other_projects`）。
-
-## 8. Snapshot 保留规则
-
-- 每个项目最多保留 **10** 份（`MAX_SNAPSHOTS_PER_PROJECT`）。
-- `GitSnapshotRepository.create()` 写入成功后自动修剪：按 `captured_at DESC, id DESC` 取该项目全部 id，删除第 11 条及以后。
-- 修剪语句为 `DELETE ... WHERE project_id = :p AND id IN (...)`，**只会**影响当前项目；其他项目各自保留自己的 10 份。
-- 手动接口 `prune_old_snapshots(project_id, keep=10)` 返回删除行数；`keep < 0` 抛 `ValueError`。
-- 验证：连续写 12 份剩 10 份且为最新 10 份；A 写 12 份、B 写 3 份时 B 仍是 3 份。
-
-远程地址脱敏（`sanitize_remote_url`，位于 `app/projects/context.py`）：
-
-| 输入 | 输出 |
-| --- | --- |
-| `https://user:password@example.com/org/repo.git` | `https://example.com/org/repo.git` |
-| `https://ghp_token@example.com/...` | `https://example.com/...` |
-| `https://example.com/org/repo.git` | 原样 |
-| `git@github.com:owner/repo.git`（scp 风格） | 原样（scp 风格无凭据语义） |
-| `ssh://git@example.com/owner/repo.git` | `ssh://***@example.com/owner/repo.git` |
-| `None` / `""` / 空白 | `None` |
-| 畸形输入（`https://@host`、`@`、`://` 等） | 不抛异常，最多退化为脱敏后的字符串 |
-
-`GitSnapshotRepository.create()` 在**持久化前**调用脱敏，测试断言明文密码 / token 不出现在库中。
-
-## 9. 数据库测试隔离情况
-
-- `tests/conftest.py`：每个用例 `tmp_path` 下独立 SQLite 文件 → 独立 `Engine` → `init_db(engine)` → 独立 `sessionmaker`；用例结束 `engine.dispose()`，Session 关闭。**不做任何全局清理、不删真实库、不 mock 数据库。**
-- `tests/test_database.py` 已重写：只用 `create_engine_for(tmp_path / "isolated.db")`，并断言该 engine 不是模块级 engine。
-- `test_database_migration.py` 还断言：模块级 engine 的 url 与注入 engine 不同。
-- 验证结果：跑完整套件前后 `data/ai_dev_hub.db` 未被测试改动（mtime 仍为 14:11，`git status` 对 `data/` 无输出）。
-
-## 10. 全量测试真实输出
-
-```text
-.venv\Scripts\python.exe -m pytest -q
-........................................................................ [ 43%]
-........................................................................ [ 87%]
-.....................                                                    [100%]
-165 passed in 7.52s
+```
+tests/test_p1_4_a_database.py   17 passed
+tests/test_p1_4_a_protocol.py   18 passed
 ```
 
-| 测试文件 | 用例数 | 性质 |
-| --- | --- | --- |
-| test_provider_manager.py | 62 | P1.3 回归（未改动） |
-| test_project_repositories.py | 44 | 新增 |
-| test_project_service.py | 19 | 新增 |
-| test_database_migration.py | 13 | 新增 |
-| test_deepseek_provider_p12.py | 10 | 回归 |
-| test_deepseek_provider_p1.py | 8 | 回归 |
-| test_deepseek_provider_p13.py | 5 | 回归 |
-| test_ai_provider.py | 2 | 回归 |
-| test_database.py | 1 | 重写（同上用例数） |
-| test_config.py | 1 | 回归 |
-| **合计** | **165** | 原 89 → 165 |
+覆盖任务书 12 项：
 
-未删除、未跳过、未弱化任何既有用例。过程中出现过的失败（两个测试建目录前就注册、24 个 fixture 错误）均为测试自身前置条件问题，已修正测试，未改动被测逻辑去迁就测试。
+1. 临时库建全部新表 — `test_fresh_database_creates_every_design_table`
+2. Project 新字段（默认值、往返、ORM 全列读取） — `test_project_new_fields_default_and_round_trip`、`test_fresh_database_has_all_design_columns`、`test_project_rows_survive_orm_read_of_every_column`
+3. path 唯一约束生效（`path_key`，§3.4） — `test_path_key_unique_constraint_is_enforced`
+4. Knowledge 组合唯一约束生效（含旧库迁移后） — `test_knowledge_composite_unique_is_enforced`、`test_knowledge_different_type_or_project_is_allowed`、`test_legacy_knowledge_gets_composite_unique`
+5. 旧库迁移成功（P1.3 全表形状 + 数据） — `test_legacy_child_tables_get_design_columns`、`test_legacy_migration_keeps_child_rows_and_foreign_keys`
+6. 迁移重复执行成功、不加列 — `test_legacy_migration_is_idempotent_and_adds_nothing_twice`
+7. `init_db(engine)` 用注入库 — 既有 `tests/test_database_migration.py::test_init_db_accepts_injected_engine`（未改动）；本轮新增测试全部显式注入 `create_engine_for(tmp_path/...)`
+8. 默认初始化无回归 — 既有 `test_init_db_creates_all_tables`、`test_init_db_is_idempotent`
+9. `ProjectStack` 字段及默认值/容错 — `test_project_stack_*`（4 项）
+10. Registry 按注册顺序识别 — `test_identify_returns_first_registered_match`、`test_project_stack_pairs_adapter_with_its_verdict`
+11. 无匹配返回 `None` — `test_identify_returns_none_when_nothing_matches`、`test_project_stack_returns_none_when_nothing_matches`
+12. 原 Adapter 接口兼容 — `test_builtin_adapters_keep_the_original_interface`、`test_protocol_surface_is_declared`
 
-## 11. 未完成事项和风险
+另有：迁移冲突中止不改数据（`test_knowledge_conflict_aborts_migration_and_changes_nothing`）、人工解决后重试成功、重建失败整体回滚（含新增列）等。
 
-未做（本阶段明确不做）：
+### 4.2 相关既有套件
 
-- Scanner / 文件扫描、Git 分析器（真实读取 `.git`）、技术栈探测、ContextBuilder、GUI 接入、任何 AI 调用。
-- `ProjectAdapter` **未加** `stack()`——按决策留到 P1.4-B。
-- `ProjectDataIsolationError` 已定义但尚无抛出点，待探测层使用。
-
-风险与注意事项：
-
-1. `ALTER TABLE ADD COLUMN` 只对 SQLite 验证过；将来若换库需重写迁移。
-2. 旧库 `projects` 表若曾存在重复 `path`，新代码不阻止（未加 UNIQUE），仅新注册时检查重复；如需清理需人工处理。
-3. 归档只写 `archived_at`，不级联任何子表；层析/清理策略留给后续阶段。
-4. `enabled` 语义依赖调用方遵守"归档看 `archived_at`"，GUI 必须以 `is_archived` 为准。
-5. `ssh://` 脱敏保留 `***@` 占位（保留主机与用户形态），`https://` 则整段 userinfo 删除——两种策略不同，是有意为之，已在单测中固定。
-
-## 12. Git 状态
-
-```text
-$ git status --short
- M app/core/exceptions.py
- M app/database/__init__.py
- M app/database/database.py
- M app/database/models.py
- M app/projects/__init__.py
- M app/projects/adapter_base.py
- M tests/test_database.py
-?? app/projects/context.py
-?? app/projects/repositories.py
-?? app/projects/service.py
-?? tests/conftest.py
-?? tests/test_database_migration.py
-?? tests/test_project_repositories.py
-?? tests/test_project_service.py
-
-$ git branch --show-current
-feature/p1.3-provider-manager
-
-$ git rev-parse HEAD
-9b96752c85c31576f3f6e678969fa9df6de14547
-
-$ git stash list
-stash@{0}: On feature/p1.3-provider-manager: 1.3 finsh
-
-$ git diff --check
-（仅 LF→CRLF 提示，无空白错误）
+```
+tests/test_p1_4_a_*.py tests/test_database_migration.py tests/test_database_path_key.py
+tests/test_database.py tests/test_stack_detector.py        137 passed, 3 skipped
 ```
 
-全部 Git 写操作均未执行（未 add / commit / push / pull / merge / rebase / cherry-pick / reset / stash / checkout / switch）。暂存区为空，未切换分支，stash 原样保留。
+### 4.3 全量
+
+基线（`f36856c`，P1.3-C 修复后）：**1964 passed / 25 skipped**
+
+本轮：**2005 passed / 25 skipped**（151.16 s）
+
+差值 **+41**，与新增用例逐项吻合：新文件 35（17 + 18）+ repository 净 +4（1 条改写被 1 条替换，另新增 5 条）+ GUI 2 = 41。**未删除、未跳过任何既有用例**；skipped 数不变。
+
+### 4.4 冒烟复跑
+
+`scripts/task_p1_3_models_key_smoke.py`（37 项）、`scripts/task_f4_b3_01_commands_page_smoke.py`：**0 failure**。
+
+## 5. 行为变化（设计直接导致）
+
+1. **同一项目内、同一类型、同一标题的知识只能有一条。** 这是设计 §4 的明确要求。原仓库中 `test_knowledge_allows_same_title_twice` 断言的正是相反行为，本轮将其改写为 `test_knowledge_rejects_a_second_same_type_and_title` 并新增跨类型/跨项目可重复、改名冲突被拒、改名为自身值可保存等用例。既有服务注释“同标题可重复”同步失效。
+2. **GUI 保存重复知识**：弹窗显示“该项目已有相同类型和标题的知识条目”与建议，不写入。
+3. 迁移遇到已有重复知识时**中止并列出重复组**（`ProjectKnowledgeConflictError.conflicts`，含 project_id / knowledge_type / title / 行 id），不删除、不合并、不改写；人工处理后可重新迁移成功。
+
+## 6. 旧库兼容验证
+
+真实库 `data/ai_dev_hub.db`（sha256 `c5ce2967…c630b`，53248 字节，mtime `13:41:26`）：
+
+- 复制到临时目录后迁移：`['project_profiles.file_stats_json', 'project_profiles.entry_points_json', 'project_profiles.truncated', 'project_profiles.scanned_at', 'project_git_snapshots.commits_json', 'project_scan_runs.adapter', 'project_knowledge.unique']`；第二次 `[]`（幂等）；`PRAGMA foreign_key_check` 无违规；行数 4/1/1/10/8 全部保留；ORM 全列读取成功（Project/Profile/Knowledge/GitSnapshot/ScanRun）。
+- 原库存在 1 条 Profile 行、无重复知识（读只读副本确认），因此下次应用启动时迁移会成功。
+
+**是否触碰真实数据库**：否。
+
+| 时点 | sha256 | mtime |
+|---|---|---|
+| 本轮开始前 | `c5ce2967…c630b` | `2026-11-26 13:41:26` |
+| 全部测试 + 冒烟后 | `c5ce2967…c630b` | `2026-11-26 13:41:26`（未变） |
+
+`data/provider_credentials.json`（周长、mtime `14:38:40`）与 `.env` 均未读取内容、未改动。
+
+## 7. 已知问题（未处理，超出本轮范围）
+
+| 级别 | 问题 | 说明 | 处置 |
+|---|---|---|---|
+| P2 | `project_knowledge` 重建后外键由 `PRAGMA foreign_key_check` 兜底 | 重建在 `migrate()` 事务内逐列复制并复检外键；失败整体回滚 | 已由测试锁定 |
+| P2 | `data/provider_credentials.json` 未被 `.gitignore`（P1.3 轮发现，用户已知） | 存在被误提交风险 | 未经指示不动 |
+| P3 | 三个内置 Adapter 尚未实现 `detect_stack` | 任务书明确本轮不实现；`project_stack()` 对它们返回 `(adapter, None)` | 待 P1.4-B |
+| P3 | 既有隔离缺口：有测试路径刷新真实库 mtime | 上轮发现；本轮全部测试前后 mtime 均未变 | 未经指示不动 |
+| — | 未在真实带屏环境人工操作 | 与既往各轮相同 | 见 §8 |
+
+## 8. 人工验收建议
+
+1. 启动应用（会触发真实库迁移）：项目列表、项目资料、项目知识均正常显示。
+2. 项目知识页：新增一条“说明 / Domain”；再新增同样标题同样类型 → 弹窗“已有相同类型和标题”；改成“架构 / Domain” → 可保存。
+3. 编辑一条知识，把标题改成另一条已有标题 → 弹窗拒绝，原数据不变。
+4. 重启应用，确认数据仍在，且再次迁移不产生任何变更。
+
+---
+
+本轮完成，已停止，等待人工验收。未开始 P1.4-B，未 Commit、未 Push。

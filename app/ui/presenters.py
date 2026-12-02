@@ -67,6 +67,7 @@ ERROR_LABELS: Dict[str, str] = {
     "UnderstandingProviderError": "AI 理解调用失败",
     "UnderstandingError": "AI 理解失败",
     "project_not_found": "项目不存在（可能已被删除）",
+    "DuplicateProjectKnowledgeError": "该项目已有相同类型和标题的知识条目",
 }
 
 #: Next step shown after the label, so a user can act on the error instead
@@ -99,6 +100,7 @@ ERROR_ADVICE: Dict[str, str] = {
     "UnderstandingProviderError": "建议：稍后重试，或检查网络与模型配置。",
     "UnderstandingError": "建议：稍后重试。",
     "project_not_found": "建议：刷新项目列表后重新选择。",
+    "DuplicateProjectKnowledgeError": "建议：修改标题，或编辑或删除已有的那条知识。",
 }
 
 

@@ -18,6 +18,7 @@ from sqlalchemy.orm import sessionmaker, Session
 
 from ..core.config import get_settings
 from ..core.exceptions import (
+    DuplicateProjectKnowledgeError,
     DuplicateProjectPathError,
     ProjectError,
     ProjectNotFoundError,
@@ -48,6 +49,14 @@ from .repositories import (
     ProjectRepository,
     ScanRunRepository,
 )
+
+
+#: Adapter kind (``TechStack.kind``) → the project type it is stored as.
+_PROJECT_TYPE_BY_KIND: Dict[str, ProjectType] = {
+    "python": ProjectType.PYTHON,
+    "unity": ProjectType.UNITY,
+    "web": ProjectType.WEB,
+}
 
 
 class ProjectService:
@@ -268,10 +277,22 @@ class ProjectContextService:
         ``content=None`` (the default) creates the entry with an empty
         content rather than surfacing the sentinel; explicitly passing
         ``None`` to :meth:`update_knowledge` is what clears content.
+
+        One entry per ``(type, title)`` in a project (design §4): the
+        read-before-insert check gives the readable error, and the database
+        unique constraint remains the final guard against a race — both
+        surface as :class:`DuplicateProjectKnowledgeError`.
         """
+        knowledge_type = str(knowledge_type or "")
+        title = str(title or "")
         with self.session() as session:
             self._require(ProjectRepository(session), project_id)
-            return KnowledgeRepository(session).create(
+            repository = KnowledgeRepository(session)
+            if repository.find(project_id, knowledge_type, title) is not None:
+                raise DuplicateProjectKnowledgeError(
+                    f"knowledge {knowledge_type!r} / {title!r} already exists "
+                    f"in project {project_id}")
+            return repository.create(
                 project_id, knowledge_type, title, content)
 
     def list_knowledge(self, project_id: int, *,
@@ -286,9 +307,31 @@ class ProjectContextService:
             return KnowledgeRepository(session).get(project_id, entry_id)
 
     def update_knowledge(self, project_id: int, entry_id: int, **fields):
+        """Update an entry; a rename into an existing title is refused.
+
+        ``knowledge_type``/``title`` may also be given positionally by the
+        GUI, which reaches the repository below like every other field.
+
+        An unknown ``project_id`` raises :class:`ProjectNotFoundError` here
+        exactly as the repository's own lookup would (the entry cannot belong
+        to a project that does not exist), so addressing through a missing
+        project never reports a duplicate instead.
+        """
+        knowledge_type = fields.get("knowledge_type")
+        title = fields.get("title")
         with self.session() as session:
-            return KnowledgeRepository(session).update(
-                project_id, entry_id, **fields)
+            repository = KnowledgeRepository(session)
+            if knowledge_type is not None or title is not None:
+                current = repository.get(project_id, entry_id)
+                target = (current.knowledge_type if knowledge_type is None
+                          else str(knowledge_type),
+                          current.title if title is None else str(title))
+                found = repository.find(project_id, *target)
+                if found is not None and found.id != entry_id:
+                    raise DuplicateProjectKnowledgeError(
+                        f"knowledge {target[0]!r} / {target[1]!r} already "
+                        f"exists in project {project_id}")
+            return repository.update(project_id, entry_id, **fields)
 
     def delete_knowledge(self, project_id: int, entry_id: int) -> None:
         with self.session() as session:
@@ -357,6 +400,41 @@ class ProjectContextService:
             status_summary=summary_json,
             remote_url=info.remote_url)
         return info, snapshot
+
+    # Project type -------------------------------------------------------
+    def identify_project_type(self, project_id: int, *,
+                              registry: Optional[AdapterRegistry] = None
+                              ) -> Tuple[Optional[ProjectType], str]:
+        """Recognise the project's type and backfill ``Project.project_type``.
+
+        Explicitly triggered only — nothing calls this at start-up, at
+        registration or from :meth:`detect_stack`; the caller asks for it.
+        The adapters run read-only with no session held (the same pattern
+        as :meth:`detect_stack`), and only on success is
+        ``Project.project_type`` written, in its own short transaction.
+        Nothing else is touched: not ``detected_stack`` / profile,
+        Knowledge, Git snapshots or scan runs.
+
+        Returns ``(project_type, source_path)``: the type stored (``None``
+        when the project could not be recognised, in which case the
+        existing type is kept) and the directory the project was found at.
+        :class:`ProjectNotFoundError` is raised only for a missing project;
+        a missing directory or an unreadable one is a recognition failure.
+        """
+        project = self._require_project(project_id)
+        detector = registry if registry is not None else default_registry()
+        result = detector.project_stack(project.path)
+        if result is None:
+            return None, project.path
+        adapter, _verdict = result
+        project_type = _PROJECT_TYPE_BY_KIND.get(getattr(adapter, "kind", None))
+        if project_type is None:  # pragma: no cover - built-ins all map
+            return None, project.path
+        with self.session() as session:
+            self._require(ProjectRepository(session), project_id)
+            ProjectRepository(session).update(
+                project_id, project_type=project_type.value)
+        return project_type, detector.module_root(adapter, project.path)
 
     # Stack detection --------------------------------------------------
     def detect_stack(self, project_id: int, *,

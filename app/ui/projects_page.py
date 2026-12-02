@@ -628,7 +628,11 @@ class ProjectsPage(QWidget):
         self._report(error, f"{action}失败")
 
     def _report(self, error: BaseException, title: str) -> None:
-        QMessageBox.warning(self, title, view.error_text(error))
+        message = view.error_text(error)
+        advice = view.ERROR_ADVICE.get(view.exception_code(error))
+        if advice:
+            message = f"{message}\n\n{advice}"
+        QMessageBox.warning(self, title, message)
 
     def _set_actions_enabled(self, enabled: bool) -> None:
         for button in (self.btn_add, self.btn_refresh, self.btn_scan,

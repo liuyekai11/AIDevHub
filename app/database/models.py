@@ -49,6 +49,9 @@ class Project(Base):
     # Canonical, uniqueness-comparable form of ``path`` (see
     # app/projects/paths.py). The raw ``path`` column keeps whatever the
     # user registered and is never rewritten for uniqueness purposes.
+    # A raw-path UNIQUE constraint (design §4) is deliberately not added:
+    # ``path_key`` is the real registration rule and follows the filesystem's
+    # case behaviour; see P1_4_A_REPORT.md §3.
     path_key = Column(String(1024), nullable=False)
     # "enabled" means the project participates in the app; it is NOT the
     # archive flag. Archived projects keep enabled as-is and set archived_at.
@@ -94,6 +97,14 @@ class ProjectProfile(Base):
     meta = Column(Text, nullable=True)               # JSON text, structured only
     created_at = Column(DateTime, nullable=True)
     updated_at = Column(DateTime, nullable=True)
+    # P1.4-A (design §4): the scan summary is a machine product and may be
+    # replaced freely. These columns are nullable and are not written by the
+    # current services; ``structure_summary``/``meta`` above remain the
+    # fields readers use, so existing stored data and code paths still work.
+    file_stats_json = Column(Text, nullable=True)    # JSON text (histogram)
+    entry_points_json = Column(Text, nullable=True)  # JSON text
+    truncated = Column(Boolean, nullable=True)       # budget hit during scan
+    scanned_at = Column(DateTime, nullable=True)
 
     project = relationship("Project", back_populates="profile")
 
@@ -102,10 +113,16 @@ class ProjectKnowledge(Base):
     """User-maintained project knowledge. Never written by scanners."""
 
     __tablename__ = "project_knowledge"
+    __table_args__ = (
+        # P1.4-A (design §4): one entry per (project, type, title). The
+        # column is still named ``knowledge_type`` (the services and the
+        # context builder read that name); the constraint is the design's
+        # ``UNIQUE(project_id, kind, title)``.
+        UniqueConstraint("project_id", "knowledge_type", "title",
+                         name="uq_project_knowledge_title"),
+    )
     id = Column(Integer, primary_key=True)
     project_id = Column(Integer, ForeignKey("projects.id"), nullable=False)
-    # Same title may legitimately repeat within a project, so no unique
-    # constraint here; only the project_id filter matters.
     knowledge_type = Column(String(32), nullable=False)
     title = Column(String(256), nullable=False)
     content = Column(Text, nullable=True)
@@ -124,6 +141,8 @@ class ProjectGitSnapshot(Base):
     status_summary = Column(Text, nullable=True)
     remote_url = Column(String(1024), nullable=True)  # sanitised before storing
     captured_at = Column(DateTime, nullable=False)
+    # P1.4-A (design §4): recent commits, JSON text; not written yet.
+    commits_json = Column(Text, nullable=True)
 
 
 MAX_SNAPSHOTS_PER_PROJECT = 10
@@ -142,6 +161,8 @@ class ProjectScanRun(Base):
     error_message = Column(Text, nullable=True)
     started_at = Column(DateTime, nullable=False)
     finished_at = Column(DateTime, nullable=True)
+    # P1.4-A (design §4): which adapter produced the run; not written yet.
+    adapter = Column(String(32), nullable=True)
 
 
 __all__ = [

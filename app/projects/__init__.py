@@ -18,7 +18,13 @@ from .context import (
     ScanStatus,
     sanitize_remote_url,
 )
-from .adapter_base import STACK_KINDS, ProjectAdapter, ProjectInfo, TechStack
+from .adapter_base import (
+    STACK_KINDS,
+    ProjectAdapter,
+    ProjectInfo,
+    ProjectStack,
+    TechStack,
+)
 from .git_analyzer import (
     GIT_ANALYZER_VERSION,
     GitAnalyzer,
@@ -131,6 +137,7 @@ __all__ = [
     "ProjectContextService",
     "ProjectInfo",
     "ProjectRecord",
+    "ProjectStack",
     "ProjectRepository",
     "ProjectScanner",
     "ProjectService",

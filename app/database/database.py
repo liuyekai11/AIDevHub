@@ -25,6 +25,7 @@ from .models import Base, utcnow
 from ..core.exceptions import (
     MigrationPathKeyError,
     MigrationRestoreError,
+    ProjectKnowledgeConflictError,
     ProjectPathConflictError,
 )
 from ..core.config import get_settings
@@ -130,6 +131,49 @@ _PROJECT_COLUMNS_ADDED = (
     ("last_scan_at", "DATETIME"),
     ("archived_at", "DATETIME"),
 )
+
+# P1.4-A: columns added to the child tables by design §4. A database created
+# before them has tables without these columns; ``create_all`` never alters an
+# existing table, so without this migration the ORM's whole-row SELECT would
+# fail on that database. Same shape as ``_PROJECT_COLUMNS_ADDED``.
+_CHILD_COLUMNS_ADDED = (
+    ("project_profiles", (
+        ("file_stats_json", "TEXT"),
+        ("entry_points_json", "TEXT"),
+        ("truncated", "BOOLEAN"),
+        ("scanned_at", "DATETIME"),
+    )),
+    ("project_git_snapshots", (
+        ("commits_json", "TEXT"),
+    )),
+    ("project_scan_runs", (
+        ("adapter", "VARCHAR(32)"),
+    )),
+)
+
+# The design's UNIQUE(project_id, kind, title) on project_knowledge (the
+# column is named ``knowledge_type``). SQLite cannot add a constraint with
+# ALTER TABLE, so a table without it is rebuilt — same approach and safety
+# rules as the ``path_key`` rebuild (conflict check first, abort untouched).
+_KNOWLEDGE_UNIQUE = ("project_id", "knowledge_type", "title")
+_KNOWLEDGE_REBUILD_TABLE = "project_knowledge_rebuild"
+_KNOWLEDGE_REBUILD_COLUMNS = ("id", "project_id", "knowledge_type", "title",
+                              "content", "created_at", "updated_at")
+_CREATE_KNOWLEDGE_REBUILD = f"""
+CREATE TABLE {_KNOWLEDGE_REBUILD_TABLE} (
+    id INTEGER NOT NULL,
+    project_id INTEGER NOT NULL,
+    knowledge_type VARCHAR(32) NOT NULL,
+    title VARCHAR(256) NOT NULL,
+    content TEXT,
+    created_at DATETIME,
+    updated_at DATETIME,
+    PRIMARY KEY (id),
+    FOREIGN KEY(project_id) REFERENCES projects (id),
+    CONSTRAINT uq_project_knowledge_title
+        UNIQUE (project_id, knowledge_type, title)
+)
+"""
 
 # ``path_key`` needs a UNIQUE constraint, which SQLite cannot add with
 # ALTER TABLE, so a table without it is rebuilt (see _rebuild_projects).
@@ -346,6 +390,94 @@ def _rebuild_projects(connection: Connection, *,
 
 
 # ----------------------------------------------------------------------
+# Child-table migration (P1.4-A)
+# ----------------------------------------------------------------------
+def _add_child_columns(connection: Connection, existing: set,
+                       actions: list[str]) -> None:
+    """Add design §4 columns to child tables that predate them.
+
+    Idempotent by construction: a column is added only when it is missing, so
+    a second migration run performs no DDL. Every added column is nullable
+    (or has a default), so existing rows stay valid and existing values are
+    never rewritten.
+    """
+    for table, columns in _CHILD_COLUMNS_ADDED:
+        if table not in existing:
+            continue  # create_all below creates it with every column
+        present = _column_names(connection, table)
+        for name, ddl in columns:
+            if name in present:
+                continue
+            connection.execute(text(
+                f"ALTER TABLE {table} ADD COLUMN {name} {ddl}"))
+            actions.append(f"{table}.{name}")
+
+
+def _knowledge_has_unique(connection: Connection) -> bool:
+    """Whether ``project_knowledge`` already carries the composite UNIQUE."""
+    for constraint in inspect(connection).get_unique_constraints(
+            "project_knowledge"):
+        if tuple(constraint["column_names"]) == _KNOWLEDGE_UNIQUE:
+            return True
+    return False
+
+
+def find_knowledge_conflicts(connection: Connection) -> List[dict]:
+    """Existing knowledge rows that would violate the composite UNIQUE.
+
+    Returns one entry per duplicated ``(project_id, knowledge_type, title)``::
+
+        {"project_id": ..., "knowledge_type": ..., "title": ...,
+         "ids": [1, 2, ...]}
+
+    Read-only: nothing is deleted, merged or rewritten.
+    """
+    rows = connection.execute(text(
+        "SELECT project_id, knowledge_type, title, id FROM project_knowledge "
+        "ORDER BY project_id, knowledge_type, title, id")).fetchall()
+    groups: Dict[tuple, List[int]] = {}
+    for project_id, knowledge_type, title, row_id in rows:
+        groups.setdefault((project_id, knowledge_type, title), []).append(
+            row_id)
+    return [{"project_id": project_id, "knowledge_type": knowledge_type,
+             "title": title, "ids": ids}
+            for (project_id, knowledge_type, title), ids
+            in sorted(groups.items(), key=lambda item: str(item[0]))
+            if len(ids) > 1]
+
+
+def _rebuild_knowledge(connection: Connection) -> None:
+    """Rebuild ``project_knowledge`` with the composite UNIQUE.
+
+    Runs inside :func:`migrate`'s transaction: a failure rolls the whole
+    migration back and the original table is left untouched. Row ids are
+    preserved, so callers holding an id keep addressing the same row.
+    """
+    connection.execute(text(f"DROP TABLE IF EXISTS {_KNOWLEDGE_REBUILD_TABLE}"))
+    connection.execute(text(_CREATE_KNOWLEDGE_REBUILD))
+    connection.execute(text(
+        f"INSERT INTO {_KNOWLEDGE_REBUILD_TABLE} "
+        f"({', '.join(_KNOWLEDGE_REBUILD_COLUMNS)}) "
+        f"SELECT {', '.join(_KNOWLEDGE_REBUILD_COLUMNS)} FROM project_knowledge"))
+    host_indexes = [index for index in _indexes(connection, "project_knowledge")
+                    if index.get("column_names")]
+    connection.execute(text("DROP TABLE project_knowledge"))
+    connection.execute(text(
+        f"ALTER TABLE {_KNOWLEDGE_REBUILD_TABLE} RENAME TO project_knowledge"))
+    # SQLite does not index foreign-key columns automatically; the P1.3
+    # table was created by create_all, which may have emitted one.
+    for index in host_indexes:
+        name = index["name"]
+        if name.startswith("sqlite_autoindex"):
+            continue
+        columns = ", ".join(index["column_names"])
+        unique = "UNIQUE " if index.get("unique") else ""
+        connection.execute(text(
+            f"CREATE {unique}INDEX IF NOT EXISTS {name} "
+            f"ON project_knowledge ({columns})"))
+
+
+# ----------------------------------------------------------------------
 # Migration
 # ----------------------------------------------------------------------
 def migrate(engine_to_migrate: Engine | None = None) -> list[str]:
@@ -363,6 +495,12 @@ def migrate(engine_to_migrate: Engine | None = None) -> list[str]:
        keys computed once; both conflict detection and the rebuild use that
        one result.
     4. Create any missing tables (``create_all`` never alters existing ones).
+    5. P1.4-A: add the design §4 columns to child tables that predate them
+       and, on ``project_knowledge``, add the composite
+       ``UNIQUE(project_id, knowledge_type, title)``. SQLite cannot alter a
+       constraint in, so a table without it is rebuilt after a read-only
+       duplicate check: duplicates abort the migration with
+       :class:`ProjectKnowledgeConflictError` and nothing is modified.
 
     Foreign keys are disabled on the raw driver connection *before* the
     transaction starts and restored afterwards: dropping ``projects`` while
@@ -459,6 +597,33 @@ def migrate(engine_to_migrate: Engine | None = None) -> list[str]:
                 for table in sorted(
                         set(inspect(connection).get_table_names()) - existing):
                     actions.append(f"table {table}")
+
+                # P1.4-A child-table migration, after create_all so only
+                # pre-existing tables are altered (fresh ones came complete).
+                current = _table_names(connection)
+                _add_child_columns(connection, current, actions)
+                if "project_knowledge" in current and not _knowledge_has_unique(
+                        connection):
+                    conflicts = find_knowledge_conflicts(connection)
+                    if conflicts:
+                        raise ProjectKnowledgeConflictError(
+                            "migration aborted: existing knowledge rows repeat "
+                            "a (project, type, title); resolve manually",
+                            conflicts=conflicts)
+                    _rebuild_knowledge(connection)
+                    violations = connection.execute(
+                        text("PRAGMA foreign_key_check")).fetchall()
+                    if violations:
+                        raise IntegrityError(
+                            "foreign key check failed after rebuilding "
+                            "project_knowledge",
+                            {}, Exception(
+                                f"{len(violations)} violation(s), "
+                                f"first: {tuple(violations[0])}"))
+                    actions.append("project_knowledge.unique")
+                    logger.info(
+                        "rebuilt project_knowledge with UNIQUE %s",
+                        ", ".join(_KNOWLEDGE_UNIQUE))
         except BaseException as error:  # noqa: BLE001 - re-raised below
             # Captured *inside* the finally logic below; the raise happens
             # here so the caller still receives exactly this exception.

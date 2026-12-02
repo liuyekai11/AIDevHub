@@ -19,12 +19,16 @@ as the workspace container, not as an application of its own.
 """
 from __future__ import annotations
 
+import json
+import os
 import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from ..adapter_base import TechStack
-from .manifest_files import DEFAULT_MAX_BYTES, ManifestReader
+from ..adapter_base import (ProjectStack, TechStack, decode_entry_points,
+                            encode_entry_points,
+                            project_stack_from_evidence)
+from .manifest_files import DEFAULT_MAX_BYTES, ManifestReader, reader_for
 
 #: Lockfile name → package manager.
 LOCKFILES: Dict[str, str] = {
@@ -122,18 +126,34 @@ class WebAdapter:
         self._max_bytes = max_bytes
 
     # ------------------------------------------------------------------
-    def identify(self, path: str) -> bool:
-        return bool(self._analyse(path)[0])
+    def identify(self, path: str,
+                 reader: Optional[ManifestReader] = None) -> bool:
+        return bool(self._analyse(path, reader)[0])
 
-    def stack(self, path: str) -> List[TechStack]:
-        return self._analyse(path)[0]
+    def stack(self, path: str,
+              reader: Optional[ManifestReader] = None) -> List[TechStack]:
+        return self._analyse(path, reader)[0]
+
+    def detect_project_stack(self, path: str, reader: Optional[ManifestReader]
+                             = None) -> Optional[ProjectStack]:
+        """The root-most web stack as a :class:`ProjectStack`.
+
+        ``entry_points`` are the declared ``scripts`` of the project's own
+        ``package.json`` (the workspace container's, when the root is one),
+        carried on the entries by :func:`stack` — no second read.
+        """
+        stacks = self._analyse(path, reader)[0]
+        return project_stack_from_evidence(stacks,
+                                           decode_entry_points(stacks))
 
     # ------------------------------------------------------------------
-    def _analyse(self, path: str) -> Tuple[List[TechStack], List[str]]:
-        from .layout import candidate_directories
+    def _analyse(self, path: str, shared: Optional[ManifestReader] = None
+                 ) -> Tuple[List[TechStack], List[str]]:
+        from .layout import candidate_directories, module_roots
 
+        root_dir = Path(os.path.abspath(str(path)))
         manifest_dirs: List[Tuple[Path, ManifestReader, Dict[str, Path]]] = []
-        reader = ManifestReader(path, max_bytes=self._max_bytes)
+        reader = reader_for(path, shared, self._max_bytes)
         for directory in candidate_directories(path):
             package = reader.find(directory, "package.json")
             locks = {name: reader.find(directory, name)
@@ -169,6 +189,10 @@ class WebAdapter:
         if not manifest_dirs:
             return [], []
 
+        reader.module_roots(module_roots(reader.root,
+                                         [directory for directory, _, _
+                                          in manifest_dirs]))
+
         parsed = {}
         for directory, reader, files in manifest_dirs:
             parsed[directory] = self._parse_package(reader, files)
@@ -184,6 +208,15 @@ class WebAdapter:
                     inherited[child] = parsed[root_dir].get(
                         "package_manager") or None
 
+        # The project's own ``package.json`` (the root, or the workspace
+        # container the root is) declares the project's scripts; a container
+        # whose children carry their own manifests has no stack of its own,
+        # so its scripts ride on the first child's entry.
+        owner = next((directory for directory, _, _ in manifest_dirs
+                      if directory == root_dir), None)
+        entry_points = (parsed[owner].get("entry_points") or ()
+                        if owner is not None else ())
+
         stacks: List[TechStack] = []
         for directory, reader, files in manifest_dirs:
             data = parsed[directory]
@@ -193,8 +226,12 @@ class WebAdapter:
             stack = self._stack_for(directory, reader, files, data)
             if stack is not None:
                 if stack.package_manager is None:
-                    stack.package_manager = inherited.get(directory) or                         _root_lockfile_manager(root_dir=directory,
+                    stack.package_manager = inherited.get(directory) or \
+                        _root_lockfile_manager(root_dir=directory,
                                                manifest_dirs=manifest_dirs)
+                if not stacks and entry_points:
+                    stack.tools = sorted(set(stack.tools) | {
+                        encode_entry_points(list(entry_points))})
                 stacks.append(stack)
         return stacks, []
 
@@ -205,7 +242,12 @@ class WebAdapter:
         data: Any = None
         package = files.get("package.json")
         if package is not None:
-            data = reader.read_json(package)
+            text = reader.text(package)
+            if text is not None:
+                try:
+                    data = json.loads(text)
+                except (TypeError, ValueError):
+                    data = None
         record: Dict[str, Any] = {
             "valid_json": isinstance(data, dict),
             "present": package is not None,
@@ -213,6 +255,7 @@ class WebAdapter:
             "workspaces": [],
             "package_manager": None,
             "name": None,
+            "entry_points": [],
         }
         if not isinstance(data, dict):
             return record
@@ -238,6 +281,10 @@ class WebAdapter:
         name = data.get("name")
         if isinstance(name, str) and name.strip():
             record["name"] = name.strip()
+        scripts = data.get("scripts")
+        if isinstance(scripts, dict):
+            record["entry_points"] = sorted(
+                str(key) for key in scripts if str(key).strip())
         return record
 
     @staticmethod

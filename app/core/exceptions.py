@@ -21,6 +21,26 @@ class ProjectDataIsolationError(ProjectError):
     """A record does not belong to the project the caller addressed."""
 
 
+class ProjectContextError(ProjectError, ValueError):
+    """A project context operation was refused (P1.4-A protocol errors).
+
+    Also a ``ValueError``: bad arguments to the context layer are argument
+    errors first, and callers that already guard ``ValueError`` keep working.
+    """
+
+
+class ProjectPathViolation(ProjectContextError):
+    """A path escapes its project root (``..``, a symlink, another root)."""
+
+
+class ScanBudgetExceeded(ProjectContextError):
+    """A scan budget would be exceeded when a hard limit was requested.
+
+    Scanners report a truncated result for budget hits by default; this
+    error is for callers that ask for a hard stop instead.
+    """
+
+
 class ProjectPathConflictError(ProjectError):
     """Two or more existing projects resolve to the same canonical path.
 
@@ -67,4 +87,28 @@ class DuplicateProjectPathError(ProjectError):
 
     Wraps SQLAlchemy's ``IntegrityError`` so callers never see a raw driver
     exception and the message never carries credentials or raw SQL.
+    """
+
+
+class ProjectKnowledgeConflictError(ProjectError):
+    """Existing knowledge rows repeat a ``(project, type, title)``.
+
+    Raised by migration before any DDL runs; the duplicated groups are
+    attached on :attr:`conflicts` (project id, type, title and row ids) so
+    the operator can resolve them without the migration deleting, merging or
+    rewriting any data.
+    """
+
+    def __init__(self, message: str, conflicts: list | None = None):
+        super().__init__(message)
+        self.conflicts = conflicts or []
+
+
+class DuplicateProjectKnowledgeError(ProjectError):
+    """A knowledge entry repeats an existing ``(project, type, title)``.
+
+    Wraps the database-level unique constraint so the services, the GUI and
+    the migration never surface a raw ``IntegrityError`` (which carries SQL).
+    The triple is the project's own data and is repeated in the message; no
+    row is modified.
     """

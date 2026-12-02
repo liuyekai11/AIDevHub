@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Iterator, List
+from typing import Iterator, List, Sequence
 
 #: Immediate subdirectories inspected when looking for nested projects.
 MAX_SUBDIR_PROBES = 12
@@ -111,6 +111,36 @@ def candidate_directories(path: str | Path) -> Iterator[Path]:
         yield candidate
 
 
+def module_roots(root: Path, directories: Sequence[Path]) -> List[Path]:
+    """Modules a discovery run entered below ``root`` (empty when at root).
+
+    ``candidate_directories(root)`` probes the root and the bounded
+    directories below it. These are the roots a project found in the run
+    *is* a project of; an adapter hands them to
+    :meth:`~app.projects.adapters.manifest_files.ManifestReader.module_roots`
+    so its evidence paths are spelled relative to the module, not to the
+    container folder it was registered under. Fully contained in the bounds
+    of ``candidate_directories``: the same run, no extra scan.
+    """
+    try:
+        base = root.resolve(strict=True)
+    except (OSError, RuntimeError, ValueError):
+        return []
+    entered: List[Path] = []
+    for directory in directories:
+        try:
+            resolved = directory.resolve(strict=True)
+            resolved.relative_to(base)
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if resolved != base and resolved not in entered:
+            entered.append(resolved)
+    # Deepest first: ``ManifestReader.relative`` takes the first root that
+    # holds the path, so a nested module is not spelled through its parent.
+    entered.sort(key=lambda item: len(item.parts), reverse=True)
+    return entered
+
+
 __all__ = ["MAX_CHILD_PROBES", "MAX_NESTED_PROBES", "MAX_SUBDIR_PROBES",
            "PROBE_SKIP_DIRS",
-           "WORKSPACE_DIRS", "candidate_directories"]
+           "WORKSPACE_DIRS", "candidate_directories", "module_roots"]

@@ -62,6 +62,7 @@ from app.projects.file_access import (
     CODE_PATH_OUTSIDE_PROJECT,
     CODE_SYMLINK_REJECTED,
 )
+from app.projects.scanner import SCANNER_EXTRA_IGNORE_DIRS
 from tests import _write_standin
 
 
@@ -246,6 +247,33 @@ def test_w1_ignored_directories_are_refused(writer, project):
     for name in (".git", "node_modules", "__pycache__"):
         _write(project, f"{name}/x.txt", "one\n")
         _refused(CODE_IGNORED_PATH, writer, f"{name}/x.txt")
+
+
+@pytest.mark.parametrize("name", list(SCANNER_EXTRA_IGNORE_DIRS))
+def test_w1_scanner_only_directories_are_writable(replacing, project, name):
+    # The scanner skips build output; the writer (and the reader it uses)
+    # must not. The rule refusal happens before the handover, so the
+    # handover runs on the stand-in and the write is proved on every host.
+    writer, _bound = replacing
+    _write(project, f"{name}/x.txt", "one" + chr(10))
+    path = project / name / "x.txt"
+
+    result = writer.write_text(f"{name}/x.txt", "two" + chr(10),
+                               expected_sha256=_hash(path), dry_run=False)
+
+    assert result.verified is True
+    assert path.read_text(encoding="utf-8") == "two" + chr(10)
+
+
+def test_w1_extra_names_added_by_the_caller_are_still_refused(writer,
+                                                              project):
+    from app.projects.file_write import ProjectFileWriter
+
+    _write(project, "custom/x.txt", "one" + chr(10))
+    narrowed = ProjectFileWriter(str(project), ignore_dirs=(".git",
+                                                          "custom"))
+
+    _refused(CODE_IGNORED_PATH, narrowed, "custom/x.txt")
 
 
 def test_w1_missing_target_is_refused_and_not_created(writer, project):

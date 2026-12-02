@@ -170,6 +170,38 @@ def test_blank_title_is_refused_without_writing(page, two_projects):
     assert "不能为空" in page.knowledge_hint.text()
 
 
+def test_duplicate_type_and_title_is_refused(page, two_projects,
+                                             accept_dialogs):
+    """P1.4-A: one entry per (project, type, title) is enforced at save."""
+    a, _ = two_projects
+    _select(page, a.id)
+    page._knowledge_new_clicked()
+    _fill(page, "note", "Domain", "first")
+    page._knowledge_save_clicked()
+    assert [entry.title for entry in page.services.list_knowledge(a.id)] == [
+        "Domain"]
+
+    page._knowledge_new_clicked()
+    _fill(page, "note", "Domain", "second")
+    page._knowledge_save_clicked()
+    entries = page.services.list_knowledge(a.id)
+    assert [entry.title for entry in entries] == ["Domain"]
+    assert entries[0].content == "first"
+    assert accept_dialogs, "a warning dialog was expected"
+
+
+def test_duplicate_title_with_a_different_type_is_allowed(page, two_projects,
+                                                          accept_dialogs):
+    a, _ = two_projects
+    _select(page, a.id)
+    for kind in ("note", "module"):
+        page._knowledge_new_clicked()
+        _fill(page, kind, "Domain", kind)
+        page._knowledge_save_clicked()
+    assert [entry.title for entry in page.services.list_knowledge(a.id)] == [
+        "Domain", "Domain"]
+
+
 def test_delete_cancelled_keeps_the_entry(page, two_projects, monkeypatch):
     a, _ = two_projects
     monkeypatch.setattr(

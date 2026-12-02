@@ -20,7 +20,8 @@ from app.projects.file_access import (
     FileAccessError,
     ProjectFileAccess,
 )
-from app.projects.scanner import DEFAULT_IGNORE_DIRS
+from app.projects.scanner import (DEFAULT_IGNORE_DIRS as SCANNER_RULES,
+                                  SCANNER_EXTRA_IGNORE_DIRS, SCAN_IGNORE_DIRS)
 
 
 def _write(path, data: str | bytes = "") -> None:
@@ -115,7 +116,9 @@ def test_a_dotdot_that_stays_inside_is_allowed(access):
     assert access.read_text("pkg/../README.md").path == "README.md"
 
 
-@pytest.mark.parametrize("name", list(DEFAULT_IGNORE_DIRS))
+# Every rule the assistant enforces, whether or not the scanner also
+# skips that name: access rules are their own list.
+@pytest.mark.parametrize("name", list(fa.DEFAULT_IGNORE_DIRS))
 def test_ignored_directories_are_refused(root, name):
     _write(root / name / "x.txt", "secret")
     access = ProjectFileAccess(str(root))
@@ -123,6 +126,67 @@ def test_ignored_directories_are_refused(root, name):
         access.read_text(f"{name}/x.txt")
     assert _code(info.value) == fa.CODE_IGNORED_PATH
 
+
+@pytest.mark.parametrize("name", list(SCANNER_EXTRA_IGNORE_DIRS))
+def test_scanner_only_directories_stay_readable(root, name):
+    # The scanner skips these (build output, editor state); the assistant
+    # may still read a file the user asked for. The read goes through the
+    # same containment, size and link checks as any other file.
+    _write(root / name / "x.txt", "visible")
+    access = ProjectFileAccess(str(root))
+
+    result = access.read_text(f"{name}/x.txt")
+
+    assert result.content == "visible"
+    assert result.path == f"{name}/x.txt"
+
+
+@pytest.mark.parametrize("name", list(SCANNER_EXTRA_IGNORE_DIRS))
+def test_scanner_only_directories_are_still_bounded(root, name):
+    # Relaxing the access rules for build output must not relax the
+    # assistant's other safety checks: the file is read, but a path that
+    # leaves the project is refused even inside such a directory.
+    _write(root / name / "x.txt", "visible")
+    access = ProjectFileAccess(str(root))
+
+    with pytest.raises(FileAccessError) as info:
+        access.read_text(f"{name}/../../outside.txt")
+
+    assert _code(info.value) == fa.CODE_PATH_OUTSIDE_PROJECT
+
+
+def test_search_still_skips_the_scanners_build_output(root):
+    _write(root / "pkg" / "mod.py", "needle" + chr(10))
+    _write(root / "dist" / "bundle.js", "needle" + chr(10))
+    _write(root / "vendor" / "lib.js", "needle" + chr(10))
+    access = ProjectFileAccess(str(root))
+
+    result = access.search("needle")
+
+    if result.walk_refused:
+        assert result.hits == ()
+        return
+    paths = {hit.path for hit in result.hits}
+    # Reading a named file is allowed; the unbounded walk is not.
+    assert "pkg/mod.py" in paths
+    assert not any(path.startswith(("dist/", "vendor/")) for path in paths)
+
+
+def test_a_caller_may_add_ignore_names_but_not_drop_the_sandbox(root):
+    # ``ignore_dirs`` replaces the whole list, so a caller that narrows it
+    # takes responsibility for the sandbox rules; the platform checks
+    # (containment, size, links) are unconditional and stay on regardless.
+    _write(root / ".git" / "config", "secret")
+    _write(root / "dist" / "bundle.js", "visible")
+    access = ProjectFileAccess(str(root), ignore_dirs=(".git", "custom"))
+
+    assert access.read_text("dist/bundle.js").content == "visible"
+    with pytest.raises(FileAccessError) as info:
+        access.read_text("custom/x.txt")
+    assert _code(info.value) in (fa.CODE_IGNORED_PATH, fa.CODE_PATH_NOT_FOUND)
+    with pytest.raises(FileAccessError) as info:
+        access.read_text("custom/../../outside.txt")
+    assert _code(info.value) == fa.CODE_PATH_OUTSIDE_PROJECT
 
 def test_ignored_directories_are_not_searched(access):
     result = access.search("needle")
@@ -1372,9 +1436,13 @@ def test_nothing_is_written(root, monkeypatch):
     assert before == after
 
 
-def test_ignore_rules_come_from_the_scanner():
-    assert fa.DEFAULT_IGNORE_DIRS is DEFAULT_IGNORE_DIRS or \
-        tuple(fa.DEFAULT_IGNORE_DIRS) == tuple(DEFAULT_IGNORE_DIRS)
+def test_access_rules_are_not_the_scanners_list():
+    # P1.4-B-β follow-up: the scanner learned build-output names of its
+    # own; the assistant's rules stay as they were. Keeping the two lists
+    # distinct is the point, so they are compared, not shared.
+    assert fa.DEFAULT_IGNORE_DIRS is not SCANNER_RULES
+    assert tuple(fa.DEFAULT_IGNORE_DIRS) == tuple(SCANNER_RULES)
+    assert SCAN_IGNORE_DIRS == SCANNER_RULES + SCANNER_EXTRA_IGNORE_DIRS
 
 
 # ----------------------------------------------------------------------

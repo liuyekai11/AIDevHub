@@ -41,7 +41,7 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
 
-from .adapter_base import TechStack
+from .adapter_base import TechStack, is_encoded_control
 from .context import (
     GitSnapshotRecord, KnowledgeRecord, ProfileRecord, ProjectRecord,
     sanitize_remote_url,
@@ -328,7 +328,12 @@ class ContextBuilder:
             framework=stack.framework,
             package_manager=stack.package_manager,
             version=stack.version, module=stack.module,
-            evidence=tuple(stack.evidence), tools=tuple(stack.tools),
+            evidence=tuple(stack.evidence),
+            # Stored records never hold the encoded adapter bookkeeping
+            # (see ``TechStack.to_dict``); filtered again for a hand-edited
+            # one so the context never shows it as a tool.
+            tools=tuple(tool for tool in stack.tools
+                        if not is_encoded_control(tool)),
             confidence=round(float(stack.confidence), 3))
             for stack in stacks]
         state.counts["tech_stacks"] = len(entries)

@@ -13,8 +13,9 @@ owns persistence / scan-run orchestration.
 
 Safety rules:
 
-* Ignored directory names (see :data:`DEFAULT_IGNORE_DIRS`) are never
-  descended into.
+* Ignored directory names (see :data:`SCAN_IGNORE_DIRS`) are never
+  descended into. This is a scanning rule only: the assistant's
+  read/write rules are a separate list (``file_access.py``).
 * Symbolic links are reported but never followed, so a link cycle cannot
   loop the walk.
 * Every directory entry is checked to still resolve inside the project
@@ -61,6 +62,26 @@ DEFAULT_IGNORE_DIRS: Tuple[str, ...] = (
     "__pycache__",
     ".pytest_cache",
 )
+
+#: Design §3.2 defaults added after the scanner's first release. They stop
+#: the scan from spending its budget on build output and editor state.
+#: **Scanning only**: the assistant's read/write rules are a separate list
+#: (:data:`~app.projects.file_access.DEFAULT_IGNORE_DIRS`) and do not grow
+#: with this one.
+SCANNER_EXTRA_IGNORE_DIRS: Tuple[str, ...] = (
+    "dist",
+    "target",
+    "bin",
+    "vendor",
+    "UserSettings",
+    "coverage",
+    ".next",
+    ".nuxt",
+)
+
+#: What the scanner skips: the original rules plus the design additions.
+SCAN_IGNORE_DIRS: Tuple[str, ...] = DEFAULT_IGNORE_DIRS + \
+    SCANNER_EXTRA_IGNORE_DIRS
 
 #: How many ``key_files`` entries the profile summary keeps.
 KEY_FILE_LIST_LIMIT = 200
@@ -310,7 +331,7 @@ class ProjectScanner:
                  max_tree_depth: int = DEFAULT_MAX_TREE_DEPTH,
                  clock: Optional[Callable[[], float]] = None) -> None:
         self.budget = budget or ScanBudget()
-        names = ignore_dirs if ignore_dirs is not None else DEFAULT_IGNORE_DIRS
+        names = ignore_dirs if ignore_dirs is not None else SCAN_IGNORE_DIRS
         self._ignore_lower = {name.lower() for name in names}
         self._max_tree_entries = max(0, int(max_tree_entries))
         self._max_tree_depth = max(0, int(max_tree_depth))
@@ -1147,6 +1168,8 @@ __all__ = [
     "CODE_EXTENSIONS",
     "KEY_FILE_PATHS",
     "DEFAULT_IGNORE_DIRS",
+    "SCANNER_EXTRA_IGNORE_DIRS",
+    "SCAN_IGNORE_DIRS",
     "ENTRY_FILE_NAMES",
     "MANIFEST_FILE_NAMES",
     "ProjectScanner",

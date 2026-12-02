@@ -15,7 +15,12 @@ from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from ..core.exceptions import DuplicateProjectPathError, ProjectNotFoundError
+from ..core.exceptions import (
+    DuplicateProjectKnowledgeError,
+    DuplicateProjectPathError,
+    ProjectError,
+    ProjectNotFoundError,
+)
 from ..core.paths import path_key_for
 from ..database.models import (
     MAX_SNAPSHOTS_PER_PROJECT,
@@ -265,8 +270,29 @@ class KnowledgeRepository:
                                title=title, content=content,
                                created_at=now, updated_at=now)
         self._session.add(row)
-        self._session.flush()
+        try:
+            self._session.flush()
+        except IntegrityError as error:
+            # P1.4-A: one entry per (project, type, title) — the database is
+            # the final guard against a concurrent duplicate. Any other
+            # integrity failure (a caller-created project_id) is re-raised
+            # untouched.
+            self._session.rollback()
+            if "project_knowledge" not in str(error.orig):
+                raise
+            raise DuplicateProjectKnowledgeError(
+                f"knowledge {knowledge_type!r} / {title!r} already exists "
+                f"in project {project_id}") from error
         return _knowledge_record(row)
+
+    def find(self, project_id: int, knowledge_type: str, title: str
+             ) -> Optional[KnowledgeRecord]:
+        """The entry with exactly this ``(project, type, title)``, if any."""
+        row = self._session.scalars(select(ProjectKnowledge).where(
+            ProjectKnowledge.project_id == project_id,
+            ProjectKnowledge.knowledge_type == str(knowledge_type),
+            ProjectKnowledge.title == title)).first()
+        return _knowledge_record(row) if row is not None else None
 
     def get(self, project_id: int, entry_id: int) -> KnowledgeRecord:
         row = self._session.scalars(select(ProjectKnowledge).where(
@@ -318,7 +344,18 @@ class KnowledgeRepository:
         if content is not _UNSET:
             row.content = content
         row.updated_at = utcnow()
-        self._session.flush()
+        try:
+            self._session.flush()
+        except IntegrityError as error:
+            # Renaming into an existing (project, type, title) is refused the
+            # same way as creating a duplicate; other integrity failures are
+            # re-raised untouched.
+            self._session.rollback()
+            if "project_knowledge" not in str(error.orig):
+                raise
+            raise DuplicateProjectKnowledgeError(
+                f"knowledge {row.knowledge_type!r} / {row.title!r} already "
+                f"exists in project {project_id}") from error
         return _knowledge_record(row)
 
     def delete(self, project_id: int, entry_id: int) -> None:

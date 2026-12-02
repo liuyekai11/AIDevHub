@@ -5,7 +5,10 @@ from datetime import datetime, timedelta
 
 import pytest
 
-from app.core.exceptions import ProjectNotFoundError
+from app.core.exceptions import (
+    DuplicateProjectKnowledgeError,
+    ProjectNotFoundError,
+)
 from app.projects.context import sanitize_remote_url
 from app.projects.repositories import (
     GitSnapshotRepository,
@@ -128,12 +131,57 @@ def test_knowledge_list_filters_by_type(context_service, two_projects):
     assert len(context_service.list_knowledge(a.id)) == 3
 
 
-def test_knowledge_allows_same_title_twice(context_service, two_projects):
+def test_knowledge_rejects_a_second_same_type_and_title(context_service,
+                                                        two_projects):
+    """P1.4-A: one entry per (project, type, title) — design §4.
+
+    The read-before-insert check refuses the duplicate up front; the
+    database unique constraint is the final guard for the concurrent case
+    (verified in test_p1_4_a_database.py).
+    """
     a, _ = two_projects
     first = context_service.create_knowledge(a.id, "module", "Same", "1")
-    second = context_service.create_knowledge(a.id, "module", "Same", "2")
-    assert first.id != second.id
+    with pytest.raises(DuplicateProjectKnowledgeError):
+        context_service.create_knowledge(a.id, "module", "Same", "2")
+    assert len(context_service.list_knowledge(a.id)) == 1
+    assert context_service.get_knowledge(a.id, first.id).content == "1"
+
+
+def test_knowledge_allows_same_title_across_types(context_service,
+                                                  two_projects):
+    a, _ = two_projects
+    context_service.create_knowledge(a.id, "module", "Same", "1")
+    second = context_service.create_knowledge(a.id, "note", "Same", "2")
+    assert second.id is not None
     assert len(context_service.list_knowledge(a.id)) == 2
+
+
+def test_knowledge_allows_same_title_across_projects(context_service,
+                                                     two_projects):
+    a, b = two_projects
+    context_service.create_knowledge(a.id, "module", "Same", "1")
+    context_service.create_knowledge(b.id, "module", "Same", "2")
+    assert len(context_service.list_knowledge(a.id)) == 1
+    assert len(context_service.list_knowledge(b.id)) == 1
+
+
+def test_knowledge_update_renaming_into_a_duplicate_is_refused(
+        context_service, two_projects):
+    a, _ = two_projects
+    first = context_service.create_knowledge(a.id, "module", "Same", "1")
+    context_service.create_knowledge(a.id, "module", "Other", "2")
+    with pytest.raises(DuplicateProjectKnowledgeError):
+        context_service.update_knowledge(a.id, first.id, title="Other")
+    assert context_service.get_knowledge(a.id, first.id).title == "Same"
+
+
+def test_knowledge_update_to_its_own_values_is_allowed(context_service,
+                                                       two_projects):
+    a, _ = two_projects
+    first = context_service.create_knowledge(a.id, "module", "Same", "1")
+    updated = context_service.update_knowledge(
+        a.id, first.id, title="Same", content="3")
+    assert (updated.title, updated.content) == ("Same", "3")
 
 
 def test_knowledge_rejects_blank_fields(context_service, two_projects):
